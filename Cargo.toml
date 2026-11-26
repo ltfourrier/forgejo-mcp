@@ -1,0 +1,25 @@
+[package]
+name = "forgejo-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server (Rust) that exposes the Forgejo /api/v1 REST API with the same tool surface as the GitHub MCP connector"
+license = "MIT"
+repository = "https://github.com/ltfourrier/forgejo-mcp"
+
+[dependencies]
+rmcp = { version = "3", features = ["transport-io"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive", "env"] }
+base64 = "0.23"
+percent-encoding = "2"
+url = "2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+regex = "1"
+
+[dev-dependencies]
+wiremock = "0.6"
