@@ -5,11 +5,14 @@ An MCP (Model Context Protocol) server written in Rust that exposes a
 surface as the GitHub MCP connector** (`github_app_*`), so agents can use Forgejo
 exactly the way they use GitHub.
 
-- Transport: **stdio** (newline-delimited JSON-RPC), via the official
+- Transport: **stdio** (newline-delimited JSON-RPC, the default) or **streamable
+  HTTP** (`--transport http`), both via the official
   [`rmcp`](https://crates.io/crates/rmcp) Rust SDK.
 - API client: a thin `reqwest`-based client over Forgejo's Gitea-compatible REST API.
 - 45 tools, same names and same parameter names as the GitHub connector's tools
   (`get_me`, `issue_read`, `pull_request_read`, `search_repositories`, ...).
+- Configuration from CLI flags, environment variables, or a TOML config file
+  (see [Configuration](#configuration)).
 
 ## Build & run
 
@@ -27,7 +30,59 @@ already ends in `/api/v1` is accepted as-is). The token is sent as
 scopes you need (`read:repository`, `write:repository`, `read:issue`,
 `write:issue`, `read:user`, ...).
 
-### MCP client configuration
+## Configuration
+
+Every setting can come from a CLI flag, an environment variable, or a TOML config
+file. Precedence (highest wins): **CLI flag > environment variable > config file >
+built-in default**. A missing token is an error (exit code 2) unless one is provided
+via `--token`, `FORGEJO_TOKEN`, `FORGEJO_ACCESS_TOKEN`, or `token` in the file.
+
+### Config file
+
+Pass `--config path/to/file.toml` (or set `FORGEJO_CONFIG`). Without it, the server
+optionally loads `./forgejo-mcp.toml` and then
+`$XDG_CONFIG_HOME/forgejo-mcp/config.toml` (or `~/.config/forgejo-mcp/config.toml`)
+if present. Example — handy for local development:
+
+```toml
+url = "https://forge.example.org"
+# token = "..."              # prefer FORGEJO_TOKEN so the token is not written to disk
+transport = "http"           # "stdio" (default) or "http"
+
+[http]
+bind = "127.0.0.1:8000"      # host:port; 127.0.0.1 keeps it local
+path = "/mcp"                # endpoint path
+stateless = false            # true: no sessions (NeverSessionManager)
+json_response = false        # true: answer POSTs with application/json when possible
+sse_keep_alive_secs = 15     # SSE ping interval in seconds; 0 disables
+max_request_body_bytes = 4194304
+allowed_hosts = "example.org, example.org:8443"  # rmcp only accepts loopback Host
+                                                 # headers by default; set this when
+                                                 # serving behind a reverse proxy
+```
+
+Unknown keys are rejected, so typos fail fast. If a token is found in the file, a
+warning is printed suggesting `FORGEJO_TOKEN` instead.
+
+### Environment variables
+
+Prefix `FORGEJO_`; use `__` to nest keys:
+
+| Variable | CLI flag | Default |
+| --- | --- | --- |
+| `FORGEJO_URL` | `--url` | `https://codeberg.org` |
+| `FORGEJO_TOKEN` (or `FORGEJO_ACCESS_TOKEN`) | `--token` | — (required) |
+| `FORGEJO_CONFIG` | `--config` | auto-discovery |
+| `FORGEJO_TRANSPORT` | `--transport` | `stdio` |
+| `FORGEJO_HTTP__BIND` | `--http-bind` | `127.0.0.1:8000` |
+| `FORGEJO_HTTP__PATH` | `--http-path` | `/mcp` |
+| `FORGEJO_HTTP__STATELESS` | — | `false` |
+| `FORGEJO_HTTP__JSON_RESPONSE` | — | `false` |
+| `FORGEJO_HTTP__SSE_KEEP_ALIVE_SECS` | — | `15` (`0` disables) |
+| `FORGEJO_HTTP__MAX_REQUEST_BODY_BYTES` | — | `4194304` |
+| `FORGEJO_HTTP__ALLOWED_HOSTS` | — | loopback only |
+
+### MCP client configuration (stdio, default)
 
 ```json
 {
@@ -41,8 +96,33 @@ scopes you need (`read:repository`, `write:repository`, `read:issue`,
 }
 ```
 
+### MCP client configuration (streamable HTTP)
+
+Run `forgejo-mcp --transport http --http-bind 127.0.0.1:8000` (or set
+`FORGEJO_TRANSPORT=http` / `transport = "http"` in the config file). The endpoint is
+`http://127.0.0.1:8000/mcp` and a `GET /healthz` returns `ok`:
+
+```json
+{
+  "mcpServers": {
+    "forgejo": {
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
+      "env": { "FORGEJO_TOKEN": "<personal access token>" }
+    }
+  }
+}
+```
+
+The HTTP transport binds to loopback by default and rmcp only accepts loopback
+`Host` headers unless `http.allowed_hosts` is set. The server holds a single Forgejo
+token and the streamable HTTP transport has no authentication of its own — to expose
+it beyond localhost, put it behind a reverse proxy with TLS (and your own auth
+layer), and set `allowed_hosts` to your public hostnames.
+
 Logs go to stderr (`RUST_LOG=debug` for request-level logging); stdout carries only
-MCP traffic.
+MCP traffic. In HTTP mode the bound URL is also printed to stderr as
+`forgejo-mcp listening on http://<addr><path>` (use port `0` to get a free port).
 
 ## Tools
 
