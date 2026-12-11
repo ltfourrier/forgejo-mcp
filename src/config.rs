@@ -1,8 +1,14 @@
 //! Runtime configuration, read from command-line flags or environment variables.
 
-use std::net::SocketAddr;
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
-use clap::{Args, Parser, Subcommand};
+use anyhow::Context;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use url::Url;
 
 #[derive(Debug, Parser)]
@@ -44,13 +50,17 @@ pub struct HttpConfig {
     #[arg(long, env = "MCP_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
 
-    /// Bearer token MCP clients must send in the `Authorization` header.
+    /// How MCP clients authenticate, and which Forgejo account they act as.
+    #[arg(long = "auth", env = "MCP_AUTH_MODE", value_enum, default_value_t = AuthMode::Static)]
+    pub auth_mode: AuthMode,
+
+    /// `static` mode: bearer token MCP clients must send.
     #[arg(long, env = "MCP_AUTH_TOKEN", hide_env_values = true)]
     pub auth_token: Option<String>,
 
-    /// Serve without client authentication. Only for local development.
-    #[arg(long, env = "MCP_NO_AUTH", conflicts_with = "auth_token")]
-    pub no_auth: bool,
+    /// `token-map` mode: TOML file mapping client tokens to Forgejo tokens.
+    #[arg(long, env = "MCP_TOKENS_FILE")]
+    pub tokens_file: Option<PathBuf>,
 
     /// Host names (optionally `host:port`) accepted in the `Host` header.
     /// Set this to the public host name served by the reverse proxy.
@@ -64,19 +74,38 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuthMode {
+    /// One client token (`MCP_AUTH_TOKEN`), one Forgejo account (`FORGEJO_TOKEN`).
+    Static,
+    /// Each client token maps to its own Forgejo token (`MCP_TOKENS_FILE`).
+    TokenMap,
+    /// No client authentication; everyone acts as `FORGEJO_TOKEN`. Local development only.
+    None,
+}
+
 /// Validated Forgejo connection settings.
 #[derive(Clone)]
 pub struct Forgejo {
     pub base_url: Url,
-    pub token: String,
+    /// Server-wide token. Optional in HTTP modes where each client brings its own.
+    pub token: Option<String>,
 }
 
 impl std::fmt::Debug for Forgejo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Forgejo")
             .field("base_url", &self.base_url.as_str())
-            .field("token", &"<redacted>")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
+    }
+}
+
+impl Forgejo {
+    pub fn require_token(&self, why: &str) -> anyhow::Result<&str> {
+        self.token
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("FORGEJO_TOKEN (or --forgejo-token) is required {why}"))
     }
 }
 
@@ -85,38 +114,102 @@ impl ForgejoConfig {
         let base_url = self
             .forgejo_url
             .ok_or_else(|| anyhow::anyhow!("FORGEJO_URL (or --forgejo-url) is required"))?;
-        let token = self
-            .forgejo_token
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("FORGEJO_TOKEN (or --forgejo-token) is required"))?;
         anyhow::ensure!(
             matches!(base_url.scheme(), "http" | "https"),
             "FORGEJO_URL must be an http(s) URL"
         );
+        let token = self.forgejo_token.filter(|t| !t.trim().is_empty());
         Ok(Forgejo { base_url, token })
     }
 }
 
-/// How the HTTP transport authenticates MCP clients.
-#[derive(Clone)]
-pub enum ClientAuth {
-    Bearer(String),
-    Disabled,
+/// Minimum length of client tokens chosen by the operator.
+pub const MIN_CLIENT_TOKEN_LEN: usize = 32;
+
+/// Contents of the `token-map` file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenMap {
+    #[serde(rename = "agent", default)]
+    pub agents: Vec<AgentEntry>,
 }
 
-impl HttpConfig {
-    pub fn client_auth(&self) -> anyhow::Result<ClientAuth> {
-        match (&self.auth_token, self.no_auth) {
-            (_, true) => Ok(ClientAuth::Disabled),
-            (Some(token), false) if token.len() >= 32 => Ok(ClientAuth::Bearer(token.clone())),
-            (Some(_), false) => anyhow::bail!("MCP_AUTH_TOKEN must be at least 32 characters"),
-            (None, false) => anyhow::bail!(
-                "the HTTP transport requires MCP_AUTH_TOKEN (or --auth-token); \
-                 pass --no-auth to run without authentication"
-            ),
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEntry {
+    /// Label used in logs.
+    pub name: String,
+    /// Bearer token the agent sends to this server.
+    pub client_token: String,
+    /// Forgejo token used on the agent's behalf.
+    pub forgejo_token: String,
+}
+
+impl std::fmt::Debug for AgentEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentEntry")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }
+
+impl TokenMap {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        warn_if_world_readable(path);
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading tokens file {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("invalid tokens file {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let map: TokenMap = toml::from_str(text)?;
+        map.check()?;
+        Ok(map)
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.agents.is_empty(), "tokens file defines no [[agent]]");
+        let mut names = HashSet::new();
+        let mut tokens = HashSet::new();
+        for agent in &self.agents {
+            anyhow::ensure!(!agent.name.trim().is_empty(), "an agent has an empty name");
+            anyhow::ensure!(
+                names.insert(&agent.name),
+                "duplicate agent name {:?}",
+                agent.name
+            );
+            anyhow::ensure!(
+                agent.client_token.len() >= MIN_CLIENT_TOKEN_LEN,
+                "agent {:?}: client_token must be at least {MIN_CLIENT_TOKEN_LEN} characters",
+                agent.name
+            );
+            anyhow::ensure!(
+                tokens.insert(&agent.client_token),
+                "agent {:?}: client_token is used more than once",
+                agent.name
+            );
+            anyhow::ensure!(
+                !agent.forgejo_token.trim().is_empty(),
+                "agent {:?}: forgejo_token is empty",
+                agent.name
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn warn_if_world_readable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        tracing::warn!(path = %path.display(), "tokens file is readable by group/others; chmod 600 it");
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_world_readable(_: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -130,52 +223,80 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_config_requires_url_and_token() {
+    fn forgejo_config_validation() {
         assert!(forgejo(None, Some("t")).validate().is_err());
-        assert!(forgejo(Some("https://f.example"), None).validate().is_err());
-        assert!(
-            forgejo(Some("https://f.example"), Some("  "))
-                .validate()
-                .is_err()
-        );
         assert!(
             forgejo(Some("ftp://f.example"), Some("t"))
                 .validate()
                 .is_err()
         );
-        assert!(
-            forgejo(Some("https://f.example"), Some("t"))
-                .validate()
-                .is_ok()
-        );
+        let f = forgejo(Some("https://f.example"), Some("  "))
+            .validate()
+            .unwrap();
+        assert!(f.token.is_none());
+        let f = forgejo(Some("https://f.example"), Some("t"))
+            .validate()
+            .unwrap();
+        assert_eq!(f.require_token("").unwrap(), "t");
     }
 
     #[test]
-    fn debug_output_redacts_token() {
+    fn debug_output_redacts_tokens() {
         let f = forgejo(Some("https://f.example"), Some("secret"))
             .validate()
             .unwrap();
         assert!(!format!("{f:?}").contains("secret"));
+        let map: TokenMap = toml::from_str(&agent_toml("a", &"c".repeat(32), "secret")).unwrap();
+        assert!(!format!("{map:?}").contains("secret"));
+    }
+
+    fn agent_toml(name: &str, client: &str, forgejo: &str) -> String {
+        format!(
+            "[[agent]]\nname = {name:?}\nclient_token = {client:?}\nforgejo_token = {forgejo:?}\n"
+        )
     }
 
     #[test]
-    fn http_requires_auth_unless_disabled() {
+    fn token_map_validation() {
+        let long = "x".repeat(32);
+        let ok = |s: &str| {
+            toml::from_str::<TokenMap>(s)
+                .map_err(anyhow::Error::from)?
+                .check()
+        };
+
+        assert!(ok(&agent_toml("a", &long, "f")).is_ok());
+        assert!(ok("").is_err(), "no agents");
+        assert!(
+            ok(&agent_toml("a", "short", "f")).is_err(),
+            "short client token"
+        );
+        assert!(
+            ok(&agent_toml("a", &long, "")).is_err(),
+            "empty forgejo token"
+        );
+        let dup_token = agent_toml("a", &long, "f") + &agent_toml("b", &long, "g");
+        assert!(ok(&dup_token).is_err(), "duplicate client token");
+        let dup_name = agent_toml("a", &long, "f") + &agent_toml("a", &"y".repeat(32), "g");
+        assert!(ok(&dup_name).is_err(), "duplicate name");
+        assert!(
+            ok("[[agent]]\nname = \"a\"\nbogus = 1\n").is_err(),
+            "unknown field"
+        );
+    }
+
+    #[test]
+    fn auth_mode_parsing() {
         let cli = Cli::try_parse_from(["forgejo-mcp", "http"]).unwrap();
         let Transport::Http(http) = cli.transport else {
             panic!()
         };
-        assert!(http.client_auth().is_err());
+        assert_eq!(http.auth_mode, AuthMode::Static);
 
-        let cli = Cli::try_parse_from(["forgejo-mcp", "http", "--auth-token", "short"]).unwrap();
+        let cli = Cli::try_parse_from(["forgejo-mcp", "http", "--auth", "token-map"]).unwrap();
         let Transport::Http(http) = cli.transport else {
             panic!()
         };
-        assert!(http.client_auth().is_err());
-
-        let cli = Cli::try_parse_from(["forgejo-mcp", "http", "--no-auth"]).unwrap();
-        let Transport::Http(http) = cli.transport else {
-            panic!()
-        };
-        assert!(matches!(http.client_auth().unwrap(), ClientAuth::Disabled));
+        assert_eq!(http.auth_mode, AuthMode::TokenMap);
     }
 }

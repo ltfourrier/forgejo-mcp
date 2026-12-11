@@ -1,26 +1,51 @@
 //! MCP server: tool definitions and server metadata.
 
 use rmcp::{
-    ErrorData, ServerHandler,
+    ErrorData, RoleServer, ServerHandler,
     handler::server::router::tool::ToolRouter,
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 
-use crate::forgejo::{self, ApiError};
+use crate::{
+    auth::Identity,
+    forgejo::{self, ApiError},
+};
 
 #[derive(Clone)]
 pub struct ForgejoServer {
-    client: forgejo::Client,
+    /// Account used when the request carries no identity of its own (stdio).
+    fixed_client: Option<forgejo::Client>,
     tool_router: ToolRouter<Self>,
 }
 
 impl ForgejoServer {
-    pub fn new(client: forgejo::Client) -> Self {
+    /// Every call acts as the same Forgejo account (stdio).
+    pub fn single_account(client: forgejo::Client) -> Self {
         Self {
-            client,
+            fixed_client: Some(client),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Each call acts as the [`Identity`] attached to its HTTP request.
+    pub fn per_request_identity() -> Self {
+        Self {
+            fixed_client: None,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn client(&self, ctx: &RequestContext<RoleServer>) -> Result<forgejo::Client, ErrorData> {
+        let from_request = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<Identity>())
+            .map(|identity| identity.client.clone());
+        from_request
+            .or_else(|| self.fixed_client.clone())
+            .ok_or_else(|| ErrorData::internal_error("request has no Forgejo identity", None))
     }
 }
 
@@ -30,8 +55,8 @@ impl ForgejoServer {
         description = "Get the Forgejo user that this server is authenticated as.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
-    async fn get_me(&self) -> Result<CallToolResult, ErrorData> {
-        match self.client.get::<serde_json::Value>("user").await {
+    async fn get_me(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        match self.client(&ctx)?.get::<serde_json::Value>("user").await {
             Ok(user) => json_result(&user),
             Err(err) => Ok(tool_error(err)),
         }

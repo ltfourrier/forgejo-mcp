@@ -21,26 +21,22 @@ use rmcp::transport::streamable_http_server::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{ClientAuth, HttpConfig},
-    forgejo,
+    auth::{Authenticator, Unauthorized},
+    config::{Forgejo, HttpConfig},
     server::ForgejoServer,
 };
 
 pub async fn serve(
     config: HttpConfig,
-    client: forgejo::Client,
+    forgejo: Forgejo,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let auth = config.client_auth()?;
-    if matches!(auth, ClientAuth::Disabled) {
+    let auth = Authenticator::from_config(&config, &forgejo)?;
+    tracing::info!(mode = ?config.auth_mode, "client authentication");
+    if !auth.requires_credentials() {
         tracing::warn!("client authentication is DISABLED; do not expose this server");
     }
-    let app = router(
-        client,
-        auth,
-        config.allowed_hosts.clone(),
-        shutdown.child_token(),
-    );
+    let app = router(auth, config.allowed_hosts.clone(), shutdown.child_token());
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "serving MCP over HTTP at /mcp");
@@ -51,13 +47,14 @@ pub async fn serve(
 }
 
 pub fn router(
-    client: forgejo::Client,
-    auth: ClientAuth,
+    auth: Authenticator,
     allowed_hosts: Vec<String>,
     cancel: CancellationToken,
 ) -> Router {
+    // Sessions carry no credentials: each request's identity is attached by
+    // `require_auth` and read by the tools from the request extensions.
     let mcp = StreamableHttpService::new(
-        move || Ok(ForgejoServer::new(client.clone())),
+        || Ok(ForgejoServer::per_request_identity()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_allowed_hosts(allowed_hosts)
@@ -74,14 +71,11 @@ pub fn router(
 }
 
 async fn require_auth(
-    State(auth): State<Arc<ClientAuth>>,
-    request: Request,
+    State(auth): State<Arc<Authenticator>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let ClientAuth::Bearer(expected) = auth.as_ref() else {
-        return next.run(request).await;
-    };
-    let presented = request
+    let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -89,35 +83,17 @@ async fn require_auth(
             let (scheme, token) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
         });
-    match presented {
-        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {
+    match auth.authenticate(bearer) {
+        Ok(identity) => {
+            tracing::debug!(agent = %identity.name, method = %request.method(), "authenticated request");
+            request.extensions_mut().insert(identity);
             next.run(request).await
         }
-        _ => (
+        Err(Unauthorized) => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
             "unauthorized",
         )
             .into_response(),
-    }
-}
-
-/// Compares two byte strings without short-circuiting on the first mismatch.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constant_time_eq_works() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

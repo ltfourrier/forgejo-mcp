@@ -4,8 +4,6 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use crate::config::Forgejo;
-
 /// Errors returned by the Forgejo client.
 #[derive(Debug)]
 pub enum ApiError {
@@ -42,16 +40,25 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(config: &Forgejo) -> anyhow::Result<Self> {
+    pub fn new(base_url: &Url, token: &str) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("forgejo-mcp/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         Ok(Self {
             http,
-            api_base: api_base(&config.base_url),
-            token: config.token.clone(),
+            api_base: api_base(base_url),
+            token: token.to_owned(),
         })
+    }
+
+    /// Same instance and connection pool, different account.
+    pub fn with_token(&self, token: &str) -> Self {
+        Self {
+            http: self.http.clone(),
+            api_base: self.api_base.clone(),
+            token: token.to_owned(),
+        }
     }
 
     /// Builds an authenticated request for a path relative to `/api/v1/`.

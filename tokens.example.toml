@@ -1,0 +1,16 @@
+# Client tokens for `forgejo-mcp http --auth token-map`.
+#
+# Each agent gets its own client token (what the MCP client sends as
+# `Authorization: Bearer ...`) and its own Forgejo account, whose token stays
+# on the server. Generate client tokens with e.g. `openssl rand -hex 32`.
+# Keep this file private: chmod 600.
+
+[[agent]]
+name = "agent-one"                 # shown in logs
+client_token = "replace-with-at-least-32-random-characters"
+forgejo_token = "forgejo-token-of-the-agent-one-account"
+
+[[agent]]
+name = "agent-two"
+client_token = "replace-with-another-32-plus-character-token"
+forgejo_token = "forgejo-token-of-the-agent-two-account"

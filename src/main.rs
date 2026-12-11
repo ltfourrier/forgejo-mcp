@@ -23,11 +23,12 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let forgejo = cli.forgejo.validate()?;
     tracing::info!(url = %forgejo.base_url, "using Forgejo instance");
-    let client = forgejo::Client::new(&forgejo)?;
 
     match cli.transport {
         Transport::Stdio => {
-            let service = ForgejoServer::new(client)
+            let token = forgejo.require_token("for the stdio transport")?;
+            let client = forgejo::Client::new(&forgejo.base_url, token)?;
+            let service = ForgejoServer::single_account(client)
                 .serve(rmcp::transport::stdio())
                 .await?;
             service.waiting().await?;
@@ -42,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
                     shutdown.cancel();
                 }
             });
-            http::serve(config, client, shutdown).await?;
+            http::serve(config, forgejo, shutdown).await?;
         }
     }
     Ok(())
