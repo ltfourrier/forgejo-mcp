@@ -45,3 +45,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
       - run: cargo test --locked
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: forgejo-mcp:ci
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,mode=max,scope=docker
+      - name: Smoke test
+        run: |
+          docker run -d --name forgejo-mcp --read-only -p 127.0.0.1:8080:8080 \
+            -e FORGEJO_URL=https://forgejo.example.com -e FORGEJO_TOKEN=unused \
+            forgejo-mcp:ci http --auth none
+          for _ in $(seq 20); do
+            if docker exec forgejo-mcp /usr/local/bin/forgejo-mcp healthcheck; then
+              curl -fsS http://127.0.0.1:8080/healthz && exit 0
+            fi
+            sleep 1
+          done
+          docker logs forgejo-mcp
+          exit 1
+
+  # Single check to require in branch protection: it passes only if every job
+  # above passed, so new jobs are covered without touching the repo settings.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [fmt, clippy, test, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || exit 1
+          done

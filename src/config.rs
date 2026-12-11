@@ -22,7 +22,7 @@ pub struct Cli {
     pub forgejo: ForgejoConfig,
 
     #[command(subcommand)]
-    pub transport: Transport,
+    pub command: Command,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -37,11 +37,26 @@ pub struct ForgejoConfig {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Transport {
+pub enum Command {
     /// Serve MCP over stdin/stdout (for clients that spawn the server).
     Stdio,
     /// Serve MCP over Streamable HTTP. Plain HTTP only: terminate TLS in a reverse proxy.
     Http(HttpConfig),
+    /// Probe `/healthz` of a running HTTP server; exit 0 if healthy.
+    /// For container health checks, where no curl or wget is available.
+    Healthcheck(HealthcheckConfig),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HealthcheckConfig {
+    /// Address the HTTP server listens on. An unspecified address
+    /// (`0.0.0.0`, `::`) is probed on loopback.
+    #[arg(long, env = "MCP_BIND", default_value = "127.0.0.1:8080")]
+    pub bind: SocketAddr,
+
+    /// Seconds to wait for an answer.
+    #[arg(long, default_value_t = 3)]
+    pub timeout: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -288,15 +303,25 @@ mod tests {
     #[test]
     fn auth_mode_parsing() {
         let cli = Cli::try_parse_from(["forgejo-mcp", "http"]).unwrap();
-        let Transport::Http(http) = cli.transport else {
+        let Command::Http(http) = cli.command else {
             panic!()
         };
         assert_eq!(http.auth_mode, AuthMode::Static);
 
         let cli = Cli::try_parse_from(["forgejo-mcp", "http", "--auth", "token-map"]).unwrap();
-        let Transport::Http(http) = cli.transport else {
+        let Command::Http(http) = cli.command else {
             panic!()
         };
         assert_eq!(http.auth_mode, AuthMode::TokenMap);
+    }
+
+    #[test]
+    fn healthcheck_needs_no_forgejo_settings() {
+        let cli =
+            Cli::try_parse_from(["forgejo-mcp", "healthcheck", "--bind", "0.0.0.0:9000"]).unwrap();
+        let Command::Healthcheck(hc) = cli.command else {
+            panic!()
+        };
+        assert_eq!(hc.bind.port(), 9000);
     }
 }
