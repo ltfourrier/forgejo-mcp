@@ -1,0 +1,70 @@
+use clap::Parser;
+use rmcp::ServiceExt;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use forgejo_mcp::{
+    config::{Cli, Transport},
+    forgejo, http,
+    server::ForgejoServer,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr: stdout carries the protocol in stdio mode.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+
+    let cli = Cli::parse();
+    let forgejo = cli.forgejo.validate()?;
+    tracing::info!(url = %forgejo.base_url, "using Forgejo instance");
+    let client = forgejo::Client::new(&forgejo)?;
+
+    match cli.transport {
+        Transport::Stdio => {
+            let service = ForgejoServer::new(client)
+                .serve(rmcp::transport::stdio())
+                .await?;
+            service.waiting().await?;
+        }
+        Transport::Http(config) => {
+            let shutdown = CancellationToken::new();
+            tokio::spawn({
+                let shutdown = shutdown.clone();
+                async move {
+                    shutdown_signal().await;
+                    tracing::info!("shutting down");
+                    shutdown.cancel();
+                }
+            });
+            http::serve(config, client, shutdown).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
