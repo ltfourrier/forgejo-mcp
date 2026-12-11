@@ -3,5 +3,6 @@
 pub mod auth;
 pub mod config;
 pub mod forgejo;
+pub mod healthcheck;
 pub mod http;
 pub mod server;

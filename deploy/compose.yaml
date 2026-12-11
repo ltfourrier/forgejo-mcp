@@ -1,0 +1,30 @@
+# Example deployment of forgejo-mcp in `token-map` mode behind a reverse proxy.
+#
+#   cp ../tokens.example.toml tokens.toml   # then fill it in
+#   sudo chown 65532:65532 tokens.toml && sudo chmod 600 tokens.toml
+#   docker compose up -d
+#
+# See the "Docker" section of the README for details.
+
+services:
+  forgejo-mcp:
+    image: ghcr.io/ltfourrier/forgejo-mcp:latest
+    # Or build from a checkout instead of pulling:
+    # build: ..
+    restart: unless-stopped
+    command: ["http", "--auth", "token-map"]
+    environment:
+      FORGEJO_URL: https://forgejo.example.com
+      # Public host name served by the reverse proxy.
+      MCP_ALLOWED_HOSTS: mcp.example.com
+      MCP_TOKENS_FILE: /etc/forgejo-mcp/tokens.toml
+      RUST_LOG: info
+    volumes:
+      - ./tokens.toml:/etc/forgejo-mcp/tokens.toml:ro
+    ports:
+      # Loopback only: the reverse proxy on the host connects here. If the
+      # proxy runs in Docker too, drop `ports` and share a network instead.
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

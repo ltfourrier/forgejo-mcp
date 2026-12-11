@@ -96,6 +96,33 @@ Endpoints:
 
 The server shuts down gracefully on `SIGINT` / `SIGTERM`.
 
+### Docker
+
+The image runs `forgejo-mcp http` as a non-root user (uid/gid `65532`) on a
+distroless base, listens on `0.0.0.0:8080` inside the container, and has a
+health check built in (`forgejo-mcp healthcheck`, which probes `/healthz`).
+
+```sh
+docker build -t forgejo-mcp .
+```
+
+Pushes to `main` publish `ghcr.io/ltfourrier/forgejo-mcp:latest` (plus
+`sha-<commit>`); tags `vX.Y.Z` publish `X.Y.Z` and `X.Y`. While the package is
+private, log in first: `docker login ghcr.io` with a personal access token
+that has the `read:packages` scope.
+
+[`deploy/compose.yaml`](deploy/compose.yaml) is a ready-to-edit example for
+`token-map` mode. The tokens file is bind-mounted read-only; since the server
+runs as uid `65532`, give that uid the file and keep it private:
+
+```sh
+sudo chown 65532:65532 tokens.toml && sudo chmod 600 tokens.toml
+```
+
+(Alternatively, set `user:` in the compose file to the uid owning the file.)
+Publish the port on loopback only (`127.0.0.1:8080:8080`) and point the
+reverse proxy at it, or put both containers on a shared Docker network.
+
 ### Reverse proxy
 
 The proxy must forward the original `Host` header (and it must be listed in
@@ -120,7 +147,9 @@ cargo clippy --all-targets
 cargo test
 ```
 
-CI runs the same checks on every push and pull request.
+CI runs the same checks, plus a Docker build and smoke test, on every pull
+request and every push to `main`. The `CI passed` job succeeds only when all
+of them do: it is the one status check to require for merging.
 
 ## License
 

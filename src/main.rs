@@ -4,13 +4,26 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use forgejo_mcp::{
-    config::{Cli, Transport},
-    forgejo, http,
+    config::{Cli, Command},
+    forgejo, healthcheck, http,
     server::ForgejoServer,
 };
 
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if let Command::Healthcheck(config) = &cli.command {
+        // Runs every few seconds in a container: stay quiet, report through the exit code.
+        if let Err(e) = healthcheck::run(config) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    run(cli)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // Logs go to stderr: stdout carries the protocol in stdio mode.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -20,12 +33,11 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    let cli = Cli::parse();
     let forgejo = cli.forgejo.validate()?;
     tracing::info!(url = %forgejo.base_url, "using Forgejo instance");
 
-    match cli.transport {
-        Transport::Stdio => {
+    match cli.command {
+        Command::Stdio => {
             let token = forgejo.require_token("for the stdio transport")?;
             let client = forgejo::Client::new(&forgejo.base_url, token)?;
             let service = ForgejoServer::single_account(client)
@@ -33,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             service.waiting().await?;
         }
-        Transport::Http(config) => {
+        Command::Http(config) => {
             let shutdown = CancellationToken::new();
             tokio::spawn({
                 let shutdown = shutdown.clone();
@@ -45,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
             });
             http::serve(config, forgejo, shutdown).await?;
         }
+        Command::Healthcheck(_) => unreachable!("handled before starting the runtime"),
     }
     Ok(())
 }
