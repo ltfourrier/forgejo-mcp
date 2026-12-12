@@ -255,12 +255,12 @@ async fn app_with(globally_disabled: &[&str]) -> (Router, Writes) {
         &disabled,
     )
     .unwrap();
-    let router = http::router(
-        auth,
-        disabled,
-        vec!["127.0.0.1".into(), "localhost".into()],
-        CancellationToken::new(),
-    );
+    let options = http::RouterOptions {
+        globally_disabled: disabled,
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
+        public_url: Some("https://mcp.example.com/".parse().unwrap()),
+    };
+    let router = http::router(auth, options, CancellationToken::new());
     (router, writes)
 }
 
@@ -447,6 +447,10 @@ async fn get_repo_summarizes() {
     assert_eq!(repo["owner"], "acme");
     assert_eq!(repo["clone_url"], "https://f.example/acme/app.git");
     assert_eq!(repo["allowed_merge_styles"], json!(["rebase", "squash"]));
+    assert_eq!(
+        repo["proxy_clone_url"],
+        "https://mcp.example.com/git/acme/app.git"
+    );
 }
 
 #[tokio::test]

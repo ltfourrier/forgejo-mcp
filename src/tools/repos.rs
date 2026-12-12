@@ -26,7 +26,9 @@ impl ForgejoServer {
     #[tool(
         description = "Get a repository: its default branch (to branch from and to target \
                        pull requests at), clone URLs, the merge styles it allows, and the \
-                       permissions of the current user on it.",
+                       permissions of the current user on it. `proxy_clone_url`, when \
+                       present, is the URL to clone and push through this server, \
+                       authenticating with the same token as for MCP.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn get_repo(
@@ -35,7 +37,13 @@ impl ForgejoServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let client = self.client(&ctx)?;
-        Ok(respond(get_repo(&client, &p.owner, &p.repo).await))
+        let mut outcome = get_repo(&client, &p.owner, &p.repo).await;
+        if let (Ok(Value::Object(repo)), Some(url)) =
+            (&mut outcome, self.proxy_clone_url(&p.owner, &p.repo))
+        {
+            repo.insert("proxy_clone_url".into(), url.into());
+        }
+        Ok(respond(outcome))
     }
 }
 

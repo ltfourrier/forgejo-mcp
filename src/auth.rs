@@ -33,7 +33,7 @@ pub struct Unauthorized;
 
 pub enum Authenticator {
     /// No client authentication: every request acts as this identity.
-    Open(Identity),
+    Open(Box<Identity>),
     /// Client token -> identity.
     Tokens(Vec<(String, Identity)>),
 }
@@ -60,7 +60,7 @@ impl Authenticator {
             AuthMode::None => {
                 ignored("MCP_AUTH_TOKEN", http.auth_token.is_some());
                 ignored("MCP_TOKENS_FILE", http.tokens_file.is_some());
-                Authenticator::Open(default_identity("with --auth none")?)
+                Authenticator::Open(Box::new(default_identity("with --auth none")?))
             }
             AuthMode::Static => {
                 ignored("MCP_TOKENS_FILE", http.tokens_file.is_some());
@@ -124,7 +124,7 @@ impl Authenticator {
     /// Resolves the bearer token presented by a client.
     pub fn authenticate(&self, bearer: Option<&str>) -> Result<Identity, Unauthorized> {
         match self {
-            Authenticator::Open(identity) => Ok(identity.clone()),
+            Authenticator::Open(identity) => Ok((**identity).clone()),
             Authenticator::Tokens(entries) => {
                 let token = bearer.filter(|t| !t.is_empty()).ok_or(Unauthorized)?;
                 // Check every entry so timing does not reveal which one matched.

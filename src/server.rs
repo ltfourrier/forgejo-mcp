@@ -26,6 +26,8 @@ pub struct ForgejoServer {
     fixed_identity: Option<Identity>,
     /// Every tool, minus the ones disabled server-wide.
     tool_router: ToolRouter<Self>,
+    /// Public base URL of this server (HTTP only), for git proxy URLs.
+    public_url: Option<url::Url>,
 }
 
 impl ForgejoServer {
@@ -35,6 +37,7 @@ impl ForgejoServer {
         Self {
             fixed_identity: Some(identity),
             tool_router: router,
+            public_url: None,
         }
     }
 
@@ -45,7 +48,24 @@ impl ForgejoServer {
         Self {
             fixed_identity: None,
             tool_router: Self::router_without(globally_disabled),
+            public_url: None,
         }
+    }
+
+    pub fn with_public_url(mut self, public_url: Option<url::Url>) -> Self {
+        self.public_url = public_url;
+        self
+    }
+
+    /// URL to clone `owner/repo` through this server's git proxy, if known.
+    pub(crate) fn proxy_clone_url(&self, owner: &str, repo: &str) -> Option<String> {
+        let base = self.public_url.as_ref()?;
+        let owner = crate::forgejo::segment(owner).ok()?;
+        let repo = crate::forgejo::segment(repo).ok()?;
+        Some(format!(
+            "{}/git/{owner}/{repo}.git",
+            base.as_str().trim_end_matches('/')
+        ))
     }
 
     fn router_without(disabled: &BTreeSet<String>) -> ToolRouter<Self> {
@@ -168,7 +188,8 @@ impl ServerHandler for ForgejoServer {
 const INSTRUCTIONS: &str = "\
 Tools for working with repositories and pull requests on a Forgejo instance. \
 Repositories are named by `owner` and `repo`; pull requests by their `number`. \
-Typical loop: get_repo for the default branch and clone URL; push a branch with git; \
+Typical loop: get_repo for the default branch and clone URL (prefer `proxy_clone_url` when \
+present: it accepts this server's credentials); push a branch with git; \
 create_pull_request; get_commit_status on the head SHA to follow CI; when CI fails, \
 list_action_runs for that SHA and get_action_run_logs for the failing jobs; \
 list_pull_request_comments to read review feedback, then push fixes and reply with \

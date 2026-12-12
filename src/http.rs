@@ -3,6 +3,7 @@
 //! Serves plain HTTP; TLS is expected to be terminated by a reverse proxy.
 //! Routes:
 //! - `POST|GET|DELETE /mcp`: MCP Streamable HTTP endpoint (bearer auth)
+//! - `GET|POST /git/...`: git smart-HTTP proxy, see [`crate::git`]
 //! - `GET /healthz`: liveness probe (no auth)
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -23,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     auth::{Authenticator, Unauthorized},
     config::{Forgejo, HttpConfig},
+    git,
     server::ForgejoServer,
 };
 
@@ -37,12 +39,12 @@ pub async fn serve(
     if !auth.requires_credentials() {
         tracing::warn!("client authentication is DISABLED; do not expose this server");
     }
-    let app = router(
-        auth,
+    let options = RouterOptions {
         globally_disabled,
-        config.allowed_hosts.clone(),
-        shutdown.child_token(),
-    );
+        allowed_hosts: config.allowed_hosts.clone(),
+        public_url: config.public_url.clone(),
+    };
+    let app = router(auth, options, shutdown.child_token());
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "serving MCP over HTTP at /mcp");
@@ -52,19 +54,34 @@ pub async fn serve(
     Ok(())
 }
 
-/// `globally_disabled` must be the list the identities of `auth` were built
-/// with: those tools are removed from the server, on top of each identity's
-/// own list being enforced per request.
-pub fn router(
-    auth: Authenticator,
-    globally_disabled: BTreeSet<String>,
-    allowed_hosts: Vec<String>,
-    cancel: CancellationToken,
-) -> Router {
+#[derive(Debug, Clone, Default)]
+pub struct RouterOptions {
+    /// Must be the list the identities of the [`Authenticator`] were built
+    /// with: those tools are removed from the server, on top of each
+    /// identity's own list being enforced per request.
+    pub globally_disabled: BTreeSet<String>,
+    /// Accepted `Host` header values. Empty accepts any host.
+    pub allowed_hosts: Vec<String>,
+    /// Public base URL of this server, for git proxy clone URLs.
+    pub public_url: Option<url::Url>,
+}
+
+pub fn router(auth: Authenticator, options: RouterOptions, cancel: CancellationToken) -> Router {
+    let RouterOptions {
+        globally_disabled,
+        allowed_hosts,
+        public_url,
+    } = options;
+    let auth = Arc::new(auth);
+    let git_routes = git::routes(auth.clone(), Arc::new(allowed_hosts.clone()));
+
     // Sessions carry no credentials: each request's identity is attached by
     // `require_auth` and read by the tools from the request extensions.
     let mcp = StreamableHttpService::new(
-        move || Ok(ForgejoServer::per_request_identity(&globally_disabled)),
+        move || {
+            Ok(ForgejoServer::per_request_identity(&globally_disabled)
+                .with_public_url(public_url.clone()))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_allowed_hosts(allowed_hosts)
@@ -73,11 +90,12 @@ pub fn router(
 
     let mcp_routes = Router::new()
         .route_service("/mcp", mcp)
-        .layer(middleware::from_fn_with_state(Arc::new(auth), require_auth));
+        .layer(middleware::from_fn_with_state(auth, require_auth));
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(mcp_routes)
+        .merge(git_routes)
 }
 
 async fn require_auth(

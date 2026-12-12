@@ -97,6 +97,11 @@ pub struct HttpConfig {
         default_values_t = ["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()]
     )]
     pub allowed_hosts: Vec<String>,
+
+    /// Public base URL of this server, e.g. https://mcp.example.com. When
+    /// set, get_repo returns the URL to clone through the git proxy.
+    #[arg(long, env = "MCP_PUBLIC_URL")]
+    pub public_url: Option<Url>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
