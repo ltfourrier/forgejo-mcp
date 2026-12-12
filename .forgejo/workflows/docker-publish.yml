@@ -1,0 +1,101 @@
+name: Publish Docker image
+
+# Pushes the image to two registries, with the same tags:
+#   - ghcr.io/ltfourrier/forgejo-mcp;
+#   - this Forgejo instance's registry, <forgejo host>/<owner>/<repo>.
+# Tags: `latest` and `sha-<short>` on every push to main (i.e. every merged
+# PR); `X.Y.Z` and `X.Y` for tags `vX.Y.Z`, to pin a release.
+#
+# Repository secrets:
+#   - GHCR_TOKEN: GitHub personal access token (classic) of GHCR_USER with
+#     the `write:packages` scope;
+#   - REGISTRY_TOKEN: Forgejo access token of the repository owner
+#     with the `write:package` scope.
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/ltfourrier/forgejo-mcp
+  GHCR_USER: ltfourrier
+
+jobs:
+  publish:
+    name: Build and push
+    runs-on: docker
+    container:
+      image: docker:28-cli
+    steps:
+      - name: Install checkout dependencies
+        run: apk add --no-cache git nodejs
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Compute tags
+        id: tags
+        env:
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          short="sha-$(echo "$SHA" | cut -c1-7)"
+          case "$REF" in
+            refs/tags/v*.*.*)
+              version="${REF#refs/tags/v}"
+              versions="$version ${version%.*}"
+              ;;
+            "refs/heads/${DEFAULT_BRANCH:-main}")
+              versions="latest $short"
+              ;;
+            *)
+              versions="$short"
+              ;;
+          esac
+          forgejo_registry="${SERVER_URL#*://}"
+          forgejo_registry="${forgejo_registry%%/*}"
+          forgejo_image="$forgejo_registry/$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          tags=""
+          for v in $versions; do
+            tags="$tags $GHCR_IMAGE:$v $forgejo_image:$v"
+          done
+          echo "Tags:$tags"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "forgejo_registry=$forgejo_registry" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          args=""
+          for t in $TAGS; do args="$args -t $t"; done
+          docker build $args \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            .
+      - name: Log in
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          REGISTRY_HOST: ${{ steps.tags.outputs.forgejo_registry }}
+          REGISTRY_USER: ${{ github.repository_owner }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
+      - name: Push
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: for t in $TAGS; do docker push "$t"; done
+      - name: Log out
+        if: always()
+        env:
+          REGISTRY_HOST: ${{ steps.tags.outputs.forgejo_registry }}
+        run: |
+          docker logout ghcr.io || true
+          [ -z "$REGISTRY_HOST" ] || docker logout "$REGISTRY_HOST" || true

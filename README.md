@@ -4,6 +4,11 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for
 [Forgejo](https://forgejo.org), written in Rust on top of the official
 [`rmcp`](https://crates.io/crates/rmcp) SDK.
 
+Development happens at
+[forge.ltfourrier.net/laurent/forgejo-mcp](https://forge.ltfourrier.net/laurent/forgejo-mcp).
+The [GitHub repository](https://github.com/ltfourrier/forgejo-mcp) is a
+read-only mirror: open issues and pull requests on Forgejo.
+
 It speaks MCP over two transports:
 
 - **stdio**, for clients that spawn the server as a subprocess;
@@ -193,8 +198,13 @@ health check built in (`forgejo-mcp healthcheck`, which probes `/healthz`).
 docker build -t forgejo-mcp .
 ```
 
-Pushes to `main` publish `ghcr.io/ltfourrier/forgejo-mcp:latest` (plus
-`sha-<commit>`); tags `vX.Y.Z` publish `X.Y.Z` and `X.Y`. While the package is
+Pushes to `main` publish `latest` (plus `sha-<commit>`); tags `vX.Y.Z`
+publish `X.Y.Z` and `X.Y`. The image is published to both
+`ghcr.io/ltfourrier/forgejo-mcp` and
+`forge.ltfourrier.net/laurent/forgejo-mcp`, by Forgejo Actions with the
+`GHCR_TOKEN` (GitHub token with `write:packages`) and
+`REGISTRY_TOKEN` (Forgejo token with `write:package`) repository
+secrets. While the ghcr.io package is
 private, log in first: `docker login ghcr.io` with a personal access token
 that has the `read:packages` scope.
 
@@ -238,9 +248,12 @@ cargo clippy --all-targets
 cargo test
 ```
 
-CI runs the same checks, plus a Docker build and smoke test, on every pull
-request and every push to `main`. The `CI passed` job succeeds only when all
-of them do: it is the one status check to require for merging.
+CI runs on Forgejo Actions (`.forgejo/workflows`): the same checks, plus a
+Docker build and smoke test, on every pull request and every push to `main`.
+The `CI passed` job succeeds only when all of them do: it is the one status
+check to require for merging. The jobs run on runners labelled `docker`, and
+the Docker jobs need a Docker daemon reachable from the job container (for
+example a docker-in-docker service, passed to jobs through `DOCKER_HOST`).
 
 ## License
 

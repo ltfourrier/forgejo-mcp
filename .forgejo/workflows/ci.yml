@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Rust jobs run in a Debian image with Node (for the checkout and cache
+# actions) and a C toolchain; Rust itself is installed with rustup.
+jobs:
+  fmt:
+    name: Format
+    runs-on: docker
+    container:
+      image: node:22-trixie
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: docker
+    container:
+      image: node:22-trixie
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-clippy-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-clippy-
+      - run: cargo clippy --all-targets --locked
+
+  test:
+    name: Build and test
+    runs-on: docker
+    container:
+      image: node:22-trixie
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-test-
+      - run: cargo build --locked
+      - run: cargo test --locked
+
+  # Needs a Docker daemon reachable from the job container (DOCKER_HOST set by
+  # the runner, e.g. a docker-in-docker service).
+  docker:
+    name: Docker image
+    runs-on: docker
+    container:
+      image: docker:28-cli
+    steps:
+      - name: Install checkout dependencies
+        run: apk add --no-cache git nodejs
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Build
+        run: docker build -t "forgejo-mcp:ci-${{ github.run_id }}" .
+      - name: Smoke test
+        run: |
+          name="forgejo-mcp-ci-${{ github.run_id }}"
+          docker run -d --name "$name" --read-only \
+            -e FORGEJO_URL=https://forgejo.example.com -e FORGEJO_TOKEN=unused \
+            "forgejo-mcp:ci-${{ github.run_id }}" http --auth none
+          for _ in $(seq 20); do
+            if docker exec "$name" /usr/local/bin/forgejo-mcp healthcheck; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$name"
+          exit 1
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f "forgejo-mcp-ci-${{ github.run_id }}" || true
+          docker rmi "forgejo-mcp:ci-${{ github.run_id }}" || true
+
+  # Single check to require in branch protection: it passes only if every job
+  # above passed, so new jobs are covered without touching the repo settings.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [fmt, clippy, test, docker]
+    runs-on: docker
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || exit 1
+          done
