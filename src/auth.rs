@@ -6,9 +6,14 @@
 //! session can never act with credentials other than the ones presented on
 //! the current request.
 
+use std::{collections::BTreeSet, sync::Arc};
+
+use anyhow::Context;
+
 use crate::{
     config::{AuthMode, Forgejo, HttpConfig, MIN_CLIENT_TOKEN_LEN, TokenMap},
     forgejo,
+    server::{DisabledTools, parse_disabled_tools},
 };
 
 /// The Forgejo account a request acts as.
@@ -17,6 +22,9 @@ pub struct Identity {
     /// Label for logs: the agent name, or `default` for the server-wide account.
     pub name: String,
     pub client: forgejo::Client,
+    /// Tools this identity may not list or call: the server-wide list plus
+    /// its own.
+    pub disabled_tools: DisabledTools,
 }
 
 /// Missing or invalid client credentials.
@@ -31,7 +39,11 @@ pub enum Authenticator {
 }
 
 impl Authenticator {
-    pub fn from_config(http: &HttpConfig, forgejo: &Forgejo) -> anyhow::Result<Self> {
+    pub fn from_config(
+        http: &HttpConfig,
+        forgejo: &Forgejo,
+        globally_disabled: &BTreeSet<String>,
+    ) -> anyhow::Result<Self> {
         let ignored = |what: &str, set: bool| {
             if set {
                 tracing::warn!("{what} is ignored with --auth {:?}", http.auth_mode);
@@ -41,6 +53,7 @@ impl Authenticator {
             Ok(Identity {
                 name: "default".into(),
                 client: forgejo::Client::new(&forgejo.base_url, forgejo.require_token(why)?)?,
+                disabled_tools: Arc::new(globally_disabled.clone()),
             })
         };
         Ok(match http.auth_mode {
@@ -75,25 +88,33 @@ impl Authenticator {
                 })?;
                 let map = TokenMap::load(path)?;
                 tracing::info!(agents = map.agents.len(), "loaded tokens file");
-                Self::from_token_map(&forgejo.base_url, map)?
+                Self::from_token_map(&forgejo.base_url, map, globally_disabled)?
             }
         })
     }
 
-    pub fn from_token_map(base_url: &url::Url, map: TokenMap) -> anyhow::Result<Self> {
+    pub fn from_token_map(
+        base_url: &url::Url,
+        map: TokenMap,
+        globally_disabled: &BTreeSet<String>,
+    ) -> anyhow::Result<Self> {
         let base = forgejo::Client::new(base_url, "")?;
-        Ok(Authenticator::Tokens(
-            map.agents
-                .into_iter()
-                .map(|a| {
-                    let identity = Identity {
-                        name: a.name,
-                        client: base.with_token(&a.forgejo_token),
-                    };
-                    (a.client_token, identity)
-                })
-                .collect(),
-        ))
+        let mut entries = Vec::with_capacity(map.agents.len());
+        for a in map.agents {
+            let own = parse_disabled_tools(&a.disabled_tools)
+                .with_context(|| format!("agent {:?}", a.name))?;
+            let disabled: BTreeSet<String> = globally_disabled.union(&own).cloned().collect();
+            if !own.is_empty() {
+                tracing::info!(agent = %a.name, tools = ?own, "tools disabled for agent");
+            }
+            let identity = Identity {
+                name: a.name,
+                client: base.with_token(&a.forgejo_token),
+                disabled_tools: Arc::new(disabled),
+            };
+            entries.push((a.client_token, identity));
+        }
+        Ok(Authenticator::Tokens(entries))
     }
 
     pub fn requires_credentials(&self) -> bool {

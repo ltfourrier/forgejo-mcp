@@ -1,7 +1,8 @@
 //! Minimal Forgejo REST API client (`/api/v1`).
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, RequestBuilder, StatusCode, header};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 
 /// Errors returned by the Forgejo client.
@@ -11,6 +12,8 @@ pub enum ApiError {
     Http(reqwest::Error),
     /// Forgejo answered with a non-success status.
     Status { status: StatusCode, message: String },
+    /// A tool argument cannot be turned into a request (e.g. an empty owner).
+    InvalidArgument(String),
 }
 
 impl std::fmt::Display for ApiError {
@@ -20,6 +23,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Status { status, message } => {
                 write!(f, "Forgejo returned {status}: {message}")
             }
+            ApiError::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
         }
     }
 }
@@ -74,15 +78,58 @@ impl Client {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        send(self.request(Method::GET, path)).await
+        json(self.request(Method::GET, path)).await
+    }
+
+    pub async fn get_query<T: DeserializeOwned, Q: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Result<T, ApiError> {
+        json(self.request(Method::GET, path).query(query)).await
+    }
+
+    /// GET returning a plain-text body (e.g. Actions job logs).
+    pub async fn get_text(&self, path: &str) -> Result<String, ApiError> {
+        Ok(checked(self.request(Method::GET, path))
+            .await?
+            .text()
+            .await?)
+    }
+
+    pub async fn post<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        json(self.request(Method::POST, path).json(body)).await
+    }
+
+    pub async fn patch<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        json(self.request(Method::PATCH, path).json(body)).await
     }
 }
 
-async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
+/// Sends `request` and decodes a JSON body. An empty body decodes as `null`.
+async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiError> {
+    let bytes = checked(request).await?.bytes().await?;
+    let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+    serde_json::from_slice(bytes).map_err(|e| ApiError::Status {
+        status: StatusCode::BAD_GATEWAY,
+        message: format!("unexpected response from Forgejo: {e}"),
+    })
+}
+
+/// Sends `request`, turning a non-success status into [`ApiError::Status`].
+async fn checked(request: RequestBuilder) -> Result<reqwest::Response, ApiError> {
     let response = request.send().await?;
     let status = response.status();
     if status.is_success() {
-        return Ok(response.json().await?);
+        return Ok(response);
     }
     let body = response.text().await.unwrap_or_default();
     let message = serde_json::from_str::<serde_json::Value>(&body)
@@ -90,6 +137,37 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ApiErro
         .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
         .unwrap_or(body);
     Err(ApiError::Status { status, message })
+}
+
+/// Characters left as they are in a path segment (RFC 3986 "unreserved").
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Encodes a caller-supplied value as exactly one path segment.
+///
+/// `/` is percent-encoded and `.`/`..` are refused, so a value such as
+/// `../../admin` can never reach an endpoint other than the one intended.
+pub fn segment(value: &str) -> Result<String, ApiError> {
+    if value.is_empty() || value == "." || value == ".." {
+        return Err(ApiError::InvalidArgument(format!(
+            "{value:?} is not a valid path component"
+        )));
+    }
+    Ok(utf8_percent_encode(value, SEGMENT).to_string())
+}
+
+/// `repos/{owner}/{repo}/{rest}` with `owner` and `repo` encoded as segments.
+/// `rest` must be built from trusted text and [`segment`]-encoded values.
+pub fn repo_path(owner: &str, repo: &str, rest: &str) -> Result<String, ApiError> {
+    let base = format!("repos/{}/{}", segment(owner)?, segment(repo)?);
+    Ok(if rest.is_empty() {
+        base
+    } else {
+        format!("{base}/{rest}")
+    })
 }
 
 /// `https://host/sub` -> `https://host/sub/api/v1/`
@@ -119,5 +197,27 @@ mod tests {
         ] {
             assert_eq!(api_base(&input.parse().unwrap()).as_str(), expected);
         }
+    }
+
+    #[test]
+    fn segments_cannot_escape_their_position() {
+        assert_eq!(segment("my-repo_1.x").unwrap(), "my-repo_1.x");
+        assert_eq!(segment("feature/x").unwrap(), "feature%2Fx");
+        assert_eq!(segment("a b?c#d").unwrap(), "a%20b%3Fc%23d");
+        assert_eq!(segment("../admin").unwrap(), "..%2Fadmin");
+        for bad in ["", ".", ".."] {
+            assert!(segment(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(repo_path("o", "r", "pulls/1").unwrap(), "repos/o/r/pulls/1");
+        assert!(repo_path("..", "r", "").is_err());
+
+        // The encoded path stays under the API base once joined.
+        let base = api_base(&"https://f.example/git".parse().unwrap());
+        let path = repo_path("o", "../../../admin", "").unwrap();
+        let url = base.join(&path).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://f.example/git/api/v1/repos/o/..%2F..%2F..%2Fadmin"
+        );
     }
 }

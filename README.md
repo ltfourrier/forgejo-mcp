@@ -10,8 +10,51 @@ It speaks MCP over two transports:
 - **Streamable HTTP**, for remote clients. The server only speaks plain HTTP:
   put it behind a reverse proxy that terminates TLS.
 
-> Status: early scaffold. The only tool so far is `get_me`, which returns the
-> Forgejo user the server is authenticated as.
+> Status: early. The tools cover the pull request workflow: open a pull
+> request, follow its CI, read review feedback, answer it, and merge.
+
+## Tools
+
+Repositories are named by `owner` and `repo`, pull requests by `number`.
+Results are trimmed-down JSON, not Forgejo's raw responses.
+
+| Tool | What it does |
+| --- | --- |
+| `get_me` | The Forgejo user the server acts as. |
+| `get_repo` | Default branch, clone URLs, allowed merge styles, permissions. |
+| `create_pull_request` | Open a pull request (`base` defaults to the default branch; `draft` adds the `WIP:` prefix Forgejo uses for drafts). |
+| `get_pull_request` | Title, description, state, draft, mergeability, head and base SHAs. |
+| `list_pull_requests` | Pull requests by state, filterable by `head`, `base` and `author`. |
+| `update_pull_request` | Change title, description or base; mark ready for review (`draft: false`); close or reopen. |
+| `merge_pull_request` | Merge with a given or the repository's default style. Branch protection still applies (it is never forced); `head_sha` makes the merge fail if the branch moved. |
+| `list_pull_request_comments` | Conversation comments, and reviews with their inline comments (file, line, diff hunk, resolved). |
+| `create_pull_request_comment` | Comment on the conversation. |
+| `get_commit_status` | Combined CI status of a commit, branch or tag, with each check. |
+| `list_action_runs` | Forgejo Actions runs, e.g. for a commit SHA; gives the run `id`. |
+| `get_action_run_logs` | Jobs of a run and the end of the logs of the failed ones. Needs Forgejo 16 or newer. |
+
+### Disabling tools
+
+Every tool is enabled by default. To turn tools off, list them in
+`MCP_DISABLED_TOOLS` (or `--disable-tool`), comma-separated:
+
+```sh
+MCP_DISABLED_TOOLS=merge_pull_request,update_pull_request forgejo-mcp http ...
+```
+
+In `token-map` mode, an `[[agent]]` entry can also have its own
+`disabled_tools = ["..."]`, which adds to the server-wide list for that
+agent only.
+
+A disabled tool is fully off, not just hidden: it is not listed, and a call
+to it by name is rejected before any request reaches Forgejo, with the same
+error as a tool that does not exist. Unknown tool names are a startup error,
+so a typo cannot leave a tool enabled.
+
+This controls what the MCP server does on an agent's behalf. The actual
+security boundary is the Forgejo account behind each agent: give it only
+the repositories and permissions it needs, and use branch protection to
+control who can merge.
 
 ## Build
 
@@ -28,6 +71,7 @@ Every flag can also be set through the environment variable shown.
 | --- | --- | --- |
 | `--forgejo-url` | `FORGEJO_URL` | Base URL of the Forgejo instance (required). Sub-path installs are supported. |
 | `--forgejo-token` | `FORGEJO_TOKEN` | Server-wide Forgejo token. Required for stdio and for HTTP `static`/`none` modes; unused with `token-map`. |
+| `--disable-tool` | `MCP_DISABLED_TOOLS` | Tools to disable for every client, comma-separated. See [Disabling tools](#disabling-tools). |
 
 HTTP transport only:
 
@@ -56,6 +100,8 @@ server's tools allow, and never holds a Forgejo token it could use directly.
 
 In `token-map` mode, give each agent its own Forgejo account so that its
 actions are attributed to it and its permissions can be scoped in Forgejo.
+The account's token needs `write:repository` and `write:issue` (pull request
+comments go through Forgejo's issue API), plus `read:user` for `get_me`.
 The tokens file is TOML (see [`tokens.example.toml`](tokens.example.toml)):
 
 ```toml
@@ -63,6 +109,7 @@ The tokens file is TOML (see [`tokens.example.toml`](tokens.example.toml)):
 name = "agent-one"           # shown in logs
 client_token = "..."         # sent by the agent; at least 32 characters
 forgejo_token = "..."        # token of the agent's Forgejo account
+disabled_tools = []          # optional, see "Disabling tools"
 ```
 
 Keep it readable by the server user only (`chmod 600`); the server warns

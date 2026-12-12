@@ -14,3 +14,5 @@ forgejo_token = "forgejo-token-of-the-agent-one-account"
 name = "agent-two"
 client_token = "replace-with-another-32-plus-character-token"
 forgejo_token = "forgejo-token-of-the-agent-two-account"
+# Optional: tools this agent may not use, on top of MCP_DISABLED_TOOLS.
+disabled_tools = ["merge_pull_request"]

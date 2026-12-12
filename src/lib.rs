@@ -6,3 +6,4 @@ pub mod forgejo;
 pub mod healthcheck;
 pub mod http;
 pub mod server;
+pub mod tools;
