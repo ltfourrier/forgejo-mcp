@@ -39,30 +39,64 @@ impl From<reqwest::Error> for ApiError {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// For git traffic: no overall timeout, since clones and pushes of large
+    /// repositories legitimately take minutes.
+    git_http: reqwest::Client,
     api_base: Url,
+    web_base: Url,
     token: String,
 }
 
+const USER_AGENT: &str = concat!("forgejo-mcp/", env!("CARGO_PKG_VERSION"));
+
 impl Client {
     pub fn new(base_url: &Url, token: &str) -> anyhow::Result<Self> {
+        use std::time::Duration;
         let http = reqwest::Client::builder()
-            .user_agent(concat!("forgejo-mcp/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let git_http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(300))
             .build()?;
         Ok(Self {
             http,
+            git_http,
             api_base: api_base(base_url),
+            web_base: web_base(base_url),
             token: token.to_owned(),
         })
     }
 
-    /// Same instance and connection pool, different account.
+    /// Same instance and connection pools, different account.
     pub fn with_token(&self, token: &str) -> Self {
         Self {
-            http: self.http.clone(),
-            api_base: self.api_base.clone(),
             token: token.to_owned(),
+            ..self.clone()
         }
+    }
+
+    /// Builds an authenticated request to the smart-HTTP git endpoint
+    /// `{owner}/{repo}.git/{rest}` of this account. `rest` must be trusted.
+    pub fn git_request(
+        &self,
+        method: Method,
+        owner: &str,
+        repo: &str,
+        rest: &str,
+    ) -> Result<RequestBuilder, ApiError> {
+        let path = format!("{}/{}.git/{rest}", segment(owner)?, segment(repo)?);
+        let url = self
+            .web_base
+            .join(&path)
+            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        // Forgejo accepts an access token as the basic-auth password.
+        Ok(self
+            .git_http
+            .request(method, url)
+            .basic_auth("forgejo-mcp", Some(&self.token)))
     }
 
     /// Builds an authenticated request for a path relative to `/api/v1/`.
@@ -170,6 +204,16 @@ pub fn repo_path(owner: &str, repo: &str, rest: &str) -> Result<String, ApiError
     })
 }
 
+/// `https://host/sub?x` -> `https://host/sub/`
+fn web_base(base: &Url) -> Url {
+    let mut url = base.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    let path = format!("{}/", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    url
+}
+
 /// `https://host/sub` -> `https://host/sub/api/v1/`
 fn api_base(base: &Url) -> Url {
     let mut url = base.clone();
@@ -197,6 +241,26 @@ mod tests {
         ] {
             assert_eq!(api_base(&input.parse().unwrap()).as_str(), expected);
         }
+    }
+
+    #[test]
+    fn git_urls() {
+        let client = Client::new(&"https://f.example/git/?x=1".parse().unwrap(), "t").unwrap();
+        let req = client
+            .git_request(Method::GET, "acme", "app", "info/refs")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://f.example/git/acme/app.git/info/refs"
+        );
+        assert!(req.headers().contains_key(header::AUTHORIZATION));
+        assert!(
+            client
+                .git_request(Method::GET, "..", "app", "info/refs")
+                .is_err()
+        );
     }
 
     #[test]

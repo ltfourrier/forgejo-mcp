@@ -17,6 +17,8 @@ services:
       FORGEJO_URL: https://forgejo.example.com
       # Public host name served by the reverse proxy.
       MCP_ALLOWED_HOSTS: mcp.example.com
+      # Lets get_repo return the URL to clone through the git proxy.
+      MCP_PUBLIC_URL: https://mcp.example.com
       MCP_TOKENS_FILE: /etc/forgejo-mcp/tokens.toml
       # Tools to turn off for every agent (all are enabled by default):
       # MCP_DISABLED_TOOLS: merge_pull_request

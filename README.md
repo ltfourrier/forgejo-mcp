@@ -63,6 +63,44 @@ cargo build --release
 # binary: target/release/forgejo-mcp
 ```
 
+## Git access
+
+With the HTTP transport, the server is also a git proxy, so that clients can
+clone and push without holding a Forgejo token. Clients use the same client
+token as for MCP; the server forwards the git traffic to Forgejo with the
+Forgejo token of the client's account.
+
+```
+https://mcp.example.com/git/<owner>/<repo>.git
+```
+
+Only git's smart HTTP protocol is proxied (clone, fetch, pull, push), and
+nothing else of Forgejo is reachable this way. Git LFS is not supported.
+Pushes are subject to the Forgejo account's permissions and to branch
+protection, as usual.
+
+Git can send the client token in either of two ways:
+
+```sh
+# As a bearer token, for this host only (nothing is stored in .git/config):
+git config --global http.https://mcp.example.com/.extraHeader "Authorization: Bearer $MCP_TOKEN"
+
+# Or as the password of HTTP basic auth (any user name), e.g. via a
+# credential helper or, less safely, in the URL:
+git clone https://agent:$MCP_TOKEN@mcp.example.com/git/acme/app.git
+```
+
+In environments that only allow configuration through environment variables:
+
+```sh
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=http.https://mcp.example.com/.extraHeader
+export GIT_CONFIG_VALUE_0="Authorization: Bearer $MCP_TOKEN"
+```
+
+Set `MCP_PUBLIC_URL` and `get_repo` also returns `proxy_clone_url`, so that
+agents know which URL to clone.
+
 ## Configuration
 
 Every flag can also be set through the environment variable shown.
@@ -82,6 +120,7 @@ HTTP transport only:
 | `--auth-token` | `MCP_AUTH_TOKEN` | | `static` mode: bearer token clients must send (min. 32 chars). |
 | `--tokens-file` | `MCP_TOKENS_FILE` | | `token-map` mode: path to the tokens file. |
 | `--allowed-host` | `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Accepted `Host` header values (comma-separated in the env var). Protects against DNS rebinding. |
+| `--public-url` | `MCP_PUBLIC_URL` | | Public base URL of the server, e.g. `https://mcp.example.com`. Used for `proxy_clone_url` in `get_repo`. |
 
 ### Accounts and client authentication
 
@@ -139,6 +178,7 @@ forgejo-mcp http --auth token-map --bind 127.0.0.1:8080
 Endpoints:
 
 - `/mcp`: MCP Streamable HTTP endpoint. Requires `Authorization: Bearer <client token>`.
+- `/git/<owner>/<repo>.git`: git proxy, see [Git access](#git-access). Requires the client token (bearer or basic-auth password).
 - `/healthz`: liveness probe, no authentication.
 
 The server shuts down gracefully on `SIGINT` / `SIGTERM`.
@@ -174,7 +214,8 @@ reverse proxy at it, or put both containers on a shared Docker network.
 
 The proxy must forward the original `Host` header (and it must be listed in
 `MCP_ALLOWED_HOSTS`), and must not buffer responses, since MCP uses
-Server-Sent Events. For example, with nginx:
+Server-Sent Events. For the git proxy, it must also allow large request
+bodies. For example, with nginx:
 
 ```nginx
 location / {
@@ -182,6 +223,9 @@ location / {
     proxy_set_header Host $host;
     proxy_http_version 1.1;
     proxy_buffering off;
+    # Git pushes can be large: stream them instead of buffering or capping.
+    proxy_request_buffering off;
+    client_max_body_size 0;
     proxy_read_timeout 1h;
 }
 ```
