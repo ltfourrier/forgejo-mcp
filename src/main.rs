@@ -1,12 +1,15 @@
+use std::sync::Arc;
+
 use clap::Parser;
 use rmcp::ServiceExt;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use forgejo_mcp::{
+    auth::Identity,
     config::{Cli, Command},
     forgejo, healthcheck, http,
-    server::ForgejoServer,
+    server::{ForgejoServer, parse_disabled_tools},
 };
 
 fn main() -> anyhow::Result<()> {
@@ -35,12 +38,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     let forgejo = cli.forgejo.validate()?;
     tracing::info!(url = %forgejo.base_url, "using Forgejo instance");
+    let disabled = parse_disabled_tools(&cli.disabled_tools)?;
+    if !disabled.is_empty() {
+        tracing::info!(tools = ?disabled, "tools disabled for every client");
+    }
 
     match cli.command {
         Command::Stdio => {
             let token = forgejo.require_token("for the stdio transport")?;
-            let client = forgejo::Client::new(&forgejo.base_url, token)?;
-            let service = ForgejoServer::single_account(client)
+            let identity = Identity {
+                name: "stdio".into(),
+                client: forgejo::Client::new(&forgejo.base_url, token)?,
+                disabled_tools: Arc::new(disabled),
+            };
+            let service = ForgejoServer::single_account(identity)
                 .serve(rmcp::transport::stdio())
                 .await?;
             service.waiting().await?;
@@ -55,7 +66,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     shutdown.cancel();
                 }
             });
-            http::serve(config, forgejo, shutdown).await?;
+            http::serve(config, forgejo, disabled, shutdown).await?;
         }
         Command::Healthcheck(_) => unreachable!("handled before starting the runtime"),
     }

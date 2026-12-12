@@ -5,7 +5,7 @@
 //! - `POST|GET|DELETE /mcp`: MCP Streamable HTTP endpoint (bearer auth)
 //! - `GET /healthz`: liveness probe (no auth)
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     Router,
@@ -29,14 +29,20 @@ use crate::{
 pub async fn serve(
     config: HttpConfig,
     forgejo: Forgejo,
+    globally_disabled: BTreeSet<String>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let auth = Authenticator::from_config(&config, &forgejo)?;
+    let auth = Authenticator::from_config(&config, &forgejo, &globally_disabled)?;
     tracing::info!(mode = ?config.auth_mode, "client authentication");
     if !auth.requires_credentials() {
         tracing::warn!("client authentication is DISABLED; do not expose this server");
     }
-    let app = router(auth, config.allowed_hosts.clone(), shutdown.child_token());
+    let app = router(
+        auth,
+        globally_disabled,
+        config.allowed_hosts.clone(),
+        shutdown.child_token(),
+    );
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "serving MCP over HTTP at /mcp");
@@ -46,15 +52,19 @@ pub async fn serve(
     Ok(())
 }
 
+/// `globally_disabled` must be the list the identities of `auth` were built
+/// with: those tools are removed from the server, on top of each identity's
+/// own list being enforced per request.
 pub fn router(
     auth: Authenticator,
+    globally_disabled: BTreeSet<String>,
     allowed_hosts: Vec<String>,
     cancel: CancellationToken,
 ) -> Router {
     // Sessions carry no credentials: each request's identity is attached by
     // `require_auth` and read by the tools from the request extensions.
     let mcp = StreamableHttpService::new(
-        || Ok(ForgejoServer::per_request_identity()),
+        move || Ok(ForgejoServer::per_request_identity(&globally_disabled)),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_allowed_hosts(allowed_hosts)

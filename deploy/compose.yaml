@@ -18,6 +18,8 @@ services:
       # Public host name served by the reverse proxy.
       MCP_ALLOWED_HOSTS: mcp.example.com
       MCP_TOKENS_FILE: /etc/forgejo-mcp/tokens.toml
+      # Tools to turn off for every agent (all are enabled by default):
+      # MCP_DISABLED_TOOLS: merge_pull_request
       RUST_LOG: info
     volumes:
       - ./tokens.toml:/etc/forgejo-mcp/tokens.toml:ro

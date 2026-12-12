@@ -21,6 +21,16 @@ pub struct Cli {
     #[command(flatten)]
     pub forgejo: ForgejoConfig,
 
+    /// Tools to disable for every client, e.g. `merge_pull_request`. A
+    /// disabled tool is not listed and calls to it are rejected.
+    #[arg(
+        long = "disable-tool",
+        env = "MCP_DISABLED_TOOLS",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub disabled_tools: Vec<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -158,12 +168,16 @@ pub struct AgentEntry {
     pub client_token: String,
     /// Forgejo token used on the agent's behalf.
     pub forgejo_token: String,
+    /// Tools disabled for this agent, on top of the server-wide list.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
 }
 
 impl std::fmt::Debug for AgentEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentEntry")
             .field("name", &self.name)
+            .field("disabled_tools", &self.disabled_tools)
             .finish_non_exhaustive()
     }
 }
@@ -313,6 +327,33 @@ mod tests {
             panic!()
         };
         assert_eq!(http.auth_mode, AuthMode::TokenMap);
+    }
+
+    #[test]
+    fn disabled_tools_parsing() {
+        let cli = Cli::try_parse_from(["forgejo-mcp", "stdio"]).unwrap();
+        assert!(
+            cli.disabled_tools.is_empty(),
+            "every tool is enabled by default"
+        );
+        let cli = Cli::try_parse_from([
+            "forgejo-mcp",
+            "http",
+            "--disable-tool",
+            "merge_pull_request,update_pull_request",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.disabled_tools,
+            ["merge_pull_request", "update_pull_request"]
+        );
+
+        let map = TokenMap::parse(&format!(
+            "{}disabled_tools = [\"merge_pull_request\"]\n",
+            agent_toml("a", &"x".repeat(32), "f")
+        ))
+        .unwrap();
+        assert_eq!(map.agents[0].disabled_tools, ["merge_pull_request"]);
     }
 
     #[test]
