@@ -7,20 +7,24 @@
 //! [`all_tools`]: crate::server::ForgejoServer::all_tools
 
 mod actions;
+mod issues;
 mod pulls;
 mod repos;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
-use crate::server::ForgejoServer;
+use crate::{
+    forgejo::{self, ApiError, repo_path},
+    server::ForgejoServer,
+};
 
 impl ForgejoServer {
     /// Every tool, before any is disabled.
     pub(crate) fn all_tools() -> ToolRouter<Self> {
-        Self::repo_tools() + Self::pull_tools() + Self::ci_tools()
+        Self::repo_tools() + Self::pull_tools() + Self::issue_tools() + Self::ci_tools()
     }
 }
 
@@ -42,6 +46,118 @@ pub struct PullRef {
     pub repo: String,
     /// Pull request number, as shown in its URL.
     pub number: u64,
+}
+
+/// Which items of a list to return.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ListState {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl ListState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ListState::Open => "open",
+            ListState::Closed => "closed",
+            ListState::All => "all",
+        }
+    }
+}
+
+/// State to set on an issue or pull request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenOrClosed {
+    Open,
+    Closed,
+}
+
+/// Issues and pull requests share their numbers, and some Forgejo endpoints
+/// accept both. Tools check which one a number is, so that the issue tools
+/// cannot act on pull requests (and the other way round): disabling a pull
+/// request tool must not leave a way around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Issue,
+    PullRequest,
+}
+
+impl Kind {
+    pub(crate) fn of(issue: &Value) -> Self {
+        match issue.get("pull_request") {
+            None | Some(Value::Null) => Kind::Issue,
+            Some(_) => Kind::PullRequest,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Issue => "an issue",
+            Kind::PullRequest => "a pull request",
+        }
+    }
+
+    fn tools(self) -> &'static str {
+        match self {
+            Kind::Issue => "the issue tools",
+            Kind::PullRequest => "the pull request tools",
+        }
+    }
+}
+
+/// Fails unless `issue` (as returned by Forgejo's issue API) is a `want`.
+pub(crate) fn ensure_kind(issue: &Value, number: u64, want: Kind) -> Result<(), ApiError> {
+    let kind = Kind::of(issue);
+    if kind == want {
+        return Ok(());
+    }
+    Err(ApiError::InvalidArgument(format!(
+        "#{number} is {}, not {}; use {}",
+        kind.noun(),
+        want.noun(),
+        kind.tools()
+    )))
+}
+
+/// `issues/{number}` of a repository.
+pub(crate) fn issue_path(owner: &str, repo: &str, number: u64) -> Result<String, ApiError> {
+    repo_path(owner, repo, &format!("issues/{number}"))
+}
+
+/// Posts a comment on the conversation of issue or pull request `number`
+/// (in Forgejo, pull request conversations are issue comments), after
+/// checking that `number` is a `kind`.
+pub(crate) async fn post_comment(
+    client: &forgejo::Client,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    kind: Kind,
+    body: &str,
+) -> Result<Value, ApiError> {
+    if body.trim().is_empty() {
+        return Err(ApiError::InvalidArgument("comment body is empty".into()));
+    }
+    let path = issue_path(owner, repo, number)?;
+    let issue: Value = client.get(&path).await?;
+    ensure_kind(&issue, number, kind)?;
+    let c: Value = client
+        .post(&format!("{path}/comments"), &json!({ "body": body }))
+        .await?;
+    let mut out = pick(&c, &["id", "html_url", "created_at"]);
+    out.insert("author".into(), login(&c["user"]));
+    Ok(Value::Object(out))
+}
+
+/// The fields of a conversation comment worth showing.
+pub(crate) fn summarize_comment(c: &Value) -> Value {
+    let mut out = pick(c, &["id", "body", "created_at", "updated_at", "html_url"]);
+    out.insert("author".into(), login(&c["user"]));
+    Value::Object(out)
 }
 
 /// Copies `keys` that are present (and not null) in `value` into a new object.

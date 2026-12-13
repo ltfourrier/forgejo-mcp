@@ -186,14 +186,16 @@ impl ServerHandler for ForgejoServer {
 }
 
 const INSTRUCTIONS: &str = "\
-Tools for working with repositories and pull requests on a Forgejo instance. \
-Repositories are named by `owner` and `repo`; pull requests by their `number`. \
+Tools for working with repositories, pull requests and issues on a Forgejo instance. \
+Repositories are named by `owner` and `repo`; pull requests and issues by their `number`. \
 Typical loop: get_repo for the default branch and clone URL (prefer `proxy_clone_url` when \
 present: it accepts this server's credentials); push a branch with git; \
 create_pull_request; get_commit_status on the head SHA to follow CI; when CI fails, \
 list_action_runs for that SHA and get_action_run_logs for the failing jobs; \
 list_pull_request_comments to read review feedback, then push fixes and reply with \
-create_pull_request_comment.";
+create_pull_request_comment. Issues have their own tools (list_issues, get_issue, \
+create_issue, update_issue, list_issue_comments, create_issue_comment), which refuse \
+pull request numbers.";
 
 /// Turns the outcome of a Forgejo call into a tool result.
 ///
@@ -220,17 +222,23 @@ mod tests {
     fn every_tool_is_known() {
         let names = ForgejoServer::tool_names();
         let expected = [
+            "create_issue",
+            "create_issue_comment",
             "create_pull_request",
             "create_pull_request_comment",
             "get_action_run_logs",
             "get_commit_status",
+            "get_issue",
             "get_me",
             "get_pull_request",
             "get_repo",
             "list_action_runs",
+            "list_issue_comments",
+            "list_issues",
             "list_pull_request_comments",
             "list_pull_requests",
             "merge_pull_request",
+            "update_issue",
             "update_pull_request",
         ];
         assert_eq!(

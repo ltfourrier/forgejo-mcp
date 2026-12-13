@@ -68,6 +68,21 @@ fn pull(number: u64, title: &str, head: &str) -> Value {
     })
 }
 
+fn issue(number: u64, title: &str, labels: &[(u64, &str)], is_pull: bool) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "body": "Steps to reproduce",
+        "state": "open",
+        "html_url": format!("https://f.example/acme/app/issues/{number}"),
+        "user": { "login": "alice" },
+        "labels": labels.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "assignees": [{ "login": "bob" }],
+        "comments": 1,
+        "pull_request": if is_pull { json!({ "merged": false }) } else { Value::Null },
+    })
+}
+
 fn record(writes: &Writes, uri: &Uri, body: Value) {
     writes.lock().unwrap().push((uri.path().to_owned(), body));
 }
@@ -136,6 +151,76 @@ async fn mock_forgejo(writes: Writes) -> SocketAddr {
                     StatusCode::OK
                 },
             ),
+        )
+        .route(
+            &format!("{repo}/issues"),
+            get(|uri: Uri| async move {
+                let query = uri.query().unwrap_or_default();
+                assert!(query.contains("type=issues"), "{query}");
+                // A pull request and an issue without the label slip through,
+                // as if Forgejo had ignored the filters.
+                Json(json!([
+                    issue(7, "A pull request", &[(1, "bug")], true),
+                    issue(4, "Untagged", &[], false),
+                    issue(3, "Crash", &[(1, "bug")], false),
+                ]))
+            })
+            .post(
+                |State(w): State<Writes>, uri: Uri, Json(body): Json<Value>| async move {
+                    record(&w, &uri, body.clone());
+                    (StatusCode::CREATED, Json(issue(5, body["title"].as_str().unwrap(), &[(1, "bug")], false)))
+                },
+            ),
+        )
+        .route(
+            &format!("{repo}/issues/3"),
+            get(|| async { Json(issue(3, "Crash", &[(1, "bug")], false)) }).patch(
+                |State(w): State<Writes>, uri: Uri, Json(body): Json<Value>| async move {
+                    record(&w, &uri, body);
+                    Json(issue(3, "Crash", &[(1, "bug")], false))
+                },
+            ),
+        )
+        .route(
+            &format!("{repo}/issues/3/labels"),
+            axum::routing::put(
+                |State(w): State<Writes>, uri: Uri, Json(body): Json<Value>| async move {
+                    record(&w, &uri, body);
+                    Json(json!([]))
+                },
+            ),
+        )
+        .route(
+            &format!("{repo}/issues/3/comments"),
+            get(|| async {
+                Json(json!([{
+                    "id": 21, "body": "Same here", "user": { "login": "bob" },
+                    "created_at": "2026-12-12T10:00:00Z",
+                }]))
+            })
+            .post(
+                |State(w): State<Writes>, uri: Uri, Json(body): Json<Value>| async move {
+                    record(&w, &uri, body);
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({ "id": 22, "user": { "login": "alice" } })),
+                    )
+                },
+            ),
+        )
+        .route(
+            &format!("{repo}/issues/7"),
+            get(|| async { Json(issue(7, "Mine", &[], true)) }),
+        )
+        .route(
+            &format!("{repo}/labels"),
+            get(|| async {
+                Json(json!([{ "id": 1, "name": "bug" }, { "id": 2, "name": "docs" }]))
+            }),
+        )
+        .route(
+            "/api/v1/orgs/acme/labels",
+            get(|| async { Json(json!([{ "id": 9, "name": "org-wide" }])) }),
         )
         .route(
             &format!("{repo}/issues/7/comments"),
@@ -361,7 +446,7 @@ async fn every_tool_is_enabled_by_default() {
     let s = setup().await;
     let client = connect(s.addr, ALICE_CLIENT).await;
     let names = tool_names(&client).await;
-    assert_eq!(names.len(), 12, "{names:?}");
+    assert_eq!(names.len(), 18, "{names:?}");
     assert!(names.contains(&"merge_pull_request".to_owned()));
 }
 
@@ -595,4 +680,125 @@ async fn path_traversal_is_refused() {
     let result = call(&client, "get_repo", json!({ "owner": "..", "repo": "app" })).await;
     assert_eq!(result.is_error, Some(true));
     assert!(text_of(&result).contains("invalid argument"));
+}
+
+#[tokio::test]
+async fn list_issues_leaves_out_pull_requests() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    let args = json!({ "owner": "acme", "repo": "app", "labels": ["bug"] });
+    let out = ok_json(&call(&client, "list_issues", args).await);
+    let numbers: Vec<_> = out
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["number"].clone())
+        .collect();
+    assert_eq!(numbers, [json!(3)]);
+    assert_eq!(out[0]["labels"], json!(["bug"]));
+    assert_eq!(out[0]["assignees"], json!(["bob"]));
+    assert!(out[0].get("body").is_none());
+}
+
+#[tokio::test]
+async fn create_issue_with_label_names() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    let args = json!({
+        "owner": "acme", "repo": "app", "title": "Crash on start",
+        "labels": ["bug", "org-wide"], "assignees": ["bob"],
+    });
+    let out = ok_json(&call(&client, "create_issue", args).await);
+    assert_eq!(out["number"], 5);
+    let writes = s.writes.lock().unwrap();
+    assert_eq!(writes[0].0, "/api/v1/repos/acme/app/issues");
+    assert_eq!(
+        writes[0].1,
+        json!({ "title": "Crash on start", "body": "", "labels": [1, 9], "assignees": ["bob"] })
+    );
+}
+
+#[tokio::test]
+async fn unknown_labels_change_nothing() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    for (tool, args) in [
+        (
+            "create_issue",
+            json!({ "owner": "acme", "repo": "app", "title": "T", "labels": ["bgu"] }),
+        ),
+        (
+            "update_issue",
+            json!({ "owner": "acme", "repo": "app", "number": 3, "state": "closed", "labels": ["bgu"] }),
+        ),
+    ] {
+        let result = call(&client, tool, args).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text_of(&result).contains("unknown labels: bgu"),
+            "{}",
+            text_of(&result)
+        );
+    }
+    assert!(s.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_issue_closes_and_replaces_labels() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    let args = json!({
+        "owner": "acme", "repo": "app", "number": 3,
+        "state": "closed", "labels": ["docs"], "assignees": [],
+    });
+    ok_json(&call(&client, "update_issue", args).await);
+    let writes = s.writes.lock().unwrap();
+    assert_eq!(writes[0].0, "/api/v1/repos/acme/app/issues/3");
+    assert_eq!(writes[0].1, json!({ "state": "closed", "assignees": [] }));
+    assert_eq!(writes[1].0, "/api/v1/repos/acme/app/issues/3/labels");
+    assert_eq!(writes[1].1, json!({ "labels": [2] }));
+}
+
+#[tokio::test]
+async fn issue_comments() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    let args = json!({ "owner": "acme", "repo": "app", "number": 3 });
+    let out = ok_json(&call(&client, "list_issue_comments", args).await);
+    assert_eq!(out[0]["body"], "Same here");
+    assert_eq!(out[0]["author"], "bob");
+    let args = json!({ "owner": "acme", "repo": "app", "number": 3, "body": "Fixed" });
+    assert_eq!(
+        ok_json(&call(&client, "create_issue_comment", args).await)["id"],
+        22
+    );
+    let writes = s.writes.lock().unwrap();
+    assert_eq!(writes[0].0, "/api/v1/repos/acme/app/issues/3/comments");
+    assert_eq!(writes[0].1, json!({ "body": "Fixed" }));
+}
+
+/// Disabling the pull request tools must not leave the issue tools as a way
+/// around it, nor the other way round.
+#[tokio::test]
+async fn issue_and_pull_request_tools_stay_apart() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    for (tool, number, expected) in [
+        ("get_issue", 7, "#7 is a pull request"),
+        ("update_issue", 7, "#7 is a pull request"),
+        ("list_issue_comments", 7, "#7 is a pull request"),
+        ("create_issue_comment", 7, "#7 is a pull request"),
+        ("create_pull_request_comment", 3, "#3 is an issue"),
+    ] {
+        let args =
+            json!({ "owner": "acme", "repo": "app", "number": number, "body": "x", "title": "x" });
+        let result = call(&client, tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool}");
+        assert!(
+            text_of(&result).contains(expected),
+            "{tool}: {}",
+            text_of(&result)
+        );
+    }
+    assert!(s.writes.lock().unwrap().is_empty());
 }

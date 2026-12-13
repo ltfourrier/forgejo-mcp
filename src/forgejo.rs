@@ -139,6 +139,14 @@ impl Client {
         json(self.request(Method::POST, path).json(body)).await
     }
 
+    pub async fn put<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        json(self.request(Method::PUT, path).json(body)).await
+    }
+
     pub async fn patch<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         path: &str,

@@ -15,12 +15,14 @@ It speaks MCP over two transports:
 - **Streamable HTTP**, for remote clients. The server only speaks plain HTTP:
   put it behind a reverse proxy that terminates TLS.
 
-> Status: early. The tools cover the pull request workflow: open a pull
-> request, follow its CI, read review feedback, answer it, and merge.
+> Status: early. The tools cover the pull request workflow (open a pull
+> request, follow its CI, read review feedback, answer it, and merge) and
+> issues (find, read, open, update and comment on them).
 
 ## Tools
 
-Repositories are named by `owner` and `repo`, pull requests by `number`.
+Repositories are named by `owner` and `repo`, pull requests and issues by
+`number`.
 Results are trimmed-down JSON, not Forgejo's raw responses.
 
 | Tool | What it does |
@@ -37,6 +39,21 @@ Results are trimmed-down JSON, not Forgejo's raw responses.
 | `get_commit_status` | Combined CI status of a commit, branch or tag, with each check. |
 | `list_action_runs` | Forgejo Actions runs, e.g. for a commit SHA; gives the run `id`. |
 | `get_action_run_logs` | Jobs of a run and the end of the logs of the failed ones. Needs Forgejo 16 or newer. |
+| `list_issues` | Issues (never pull requests) by state, filterable by `labels` (any of), `assignee`, `author` and words in the text. |
+| `get_issue` | Title, description, state, labels, assignees, milestone, number of comments. |
+| `create_issue` | Open an issue, with labels (by name) and assignees. |
+| `update_issue` | Change title or description; close or reopen; replace labels or assignees. |
+| `list_issue_comments` | Comments on an issue. |
+| `create_issue_comment` | Comment on an issue. |
+
+Forgejo serves pull requests through its issue API too, but the issue tools
+refuse pull request numbers and `create_pull_request_comment` refuses issue
+numbers. Disabling the tools of one kind therefore leaves no way to act on
+it through the other.
+
+Labels are given by name. Names are looked up in the repository's labels,
+then in its organization's; an unknown name is an error, and the issue is
+left unchanged.
 
 ### Disabling tools
 
@@ -144,8 +161,11 @@ server's tools allow, and never holds a Forgejo token it could use directly.
 
 In `token-map` mode, give each agent its own Forgejo account so that its
 actions are attributed to it and its permissions can be scoped in Forgejo.
-The account's token needs `write:repository` and `write:issue` (pull request
-comments go through Forgejo's issue API), plus `read:user` for `get_me`.
+The account's token needs `write:repository` and `write:issue` (issues, and
+pull request comments, which go through Forgejo's issue API), plus
+`read:user` for `get_me`. To use organization-wide labels in `create_issue`
+and `update_issue`, it also needs `read:organization`; without it, only the
+repository's own labels are found.
 The tokens file is TOML (see [`tokens.example.toml`](tokens.example.toml)):
 
 ```toml

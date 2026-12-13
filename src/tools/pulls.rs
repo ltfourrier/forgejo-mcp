@@ -5,10 +5,13 @@ use rmcp::{
     service::RequestContext, tool, tool_router,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{MAX_PAGES, PAGE_SIZE, PullRef, login, pick, repos::default_merge_style};
+use super::{
+    Kind, ListState, MAX_PAGES, OpenOrClosed, PAGE_SIZE, PullRef, login, pick, post_comment,
+    repos::default_merge_style, summarize_comment,
+};
 use crate::{
     forgejo::{self, ApiError, repo_path},
     server::{ForgejoServer, respond},
@@ -33,25 +36,6 @@ pub struct CreatePullRequest {
     pub draft: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ListState {
-    #[default]
-    Open,
-    Closed,
-    All,
-}
-
-impl ListState {
-    fn as_str(self) -> &'static str {
-        match self {
-            ListState::Open => "open",
-            ListState::Closed => "closed",
-            ListState::All => "all",
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListPullRequests {
     /// Owner of the repository (user or organization).
@@ -71,13 +55,6 @@ pub struct ListPullRequests {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum PullState {
-    Open,
-    Closed,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpdatePullRequest {
     /// Owner of the repository (user or organization).
@@ -93,7 +70,7 @@ pub struct UpdatePullRequest {
     /// New base branch.
     pub base: Option<String>,
     /// `closed` to close the pull request, `open` to reopen it.
-    pub state: Option<PullState>,
+    pub state: Option<OpenOrClosed>,
     /// `false` marks a draft as ready for review; `true` turns it back into a
     /// draft (by removing or adding the `WIP:` title prefix).
     pub draft: Option<bool>,
@@ -259,7 +236,8 @@ impl ForgejoServer {
 
     #[tool(
         description = "Post a comment on a pull request's conversation, e.g. to answer \
-                       review feedback or say which commit fixed it.",
+                       review feedback or say which commit fixed it. Use \
+                       create_issue_comment for issues.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -272,7 +250,17 @@ impl ForgejoServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let client = self.client(&ctx)?;
-        Ok(respond(create_comment(&client, p).await))
+        Ok(respond(
+            post_comment(
+                &client,
+                &p.owner,
+                &p.repo,
+                p.number,
+                Kind::PullRequest,
+                &p.body,
+            )
+            .await,
+        ))
     }
 }
 
@@ -520,14 +508,7 @@ async fn list_pull_request_comments(
             &format!("issues/{}/comments", p.number),
         )?)
         .await?;
-    let conversation: Vec<Value> = issue_comments
-        .iter()
-        .map(|c| {
-            let mut out = pick(c, &["id", "body", "created_at", "updated_at", "html_url"]);
-            out.insert("author".into(), login(&c["user"]));
-            Value::Object(out)
-        })
-        .collect();
+    let conversation: Vec<Value> = issue_comments.iter().map(summarize_comment).collect();
 
     let reviews_path = format!("{}/reviews", pull_path(&p.owner, &p.repo, p.number)?);
     let mut reviews = Vec::new();
@@ -606,17 +587,6 @@ fn summarize_review_comment(c: &Value) -> Value {
         Value::Bool(c.get("resolver").is_some_and(|r| !r.is_null())),
     );
     Value::Object(out)
-}
-
-async fn create_comment(client: &forgejo::Client, p: CreateComment) -> Result<Value, ApiError> {
-    if p.body.trim().is_empty() {
-        return Err(ApiError::InvalidArgument("comment body is empty".into()));
-    }
-    let path = repo_path(&p.owner, &p.repo, &format!("issues/{}/comments", p.number))?;
-    let c: Value = client.post(&path, &json!({ "body": p.body })).await?;
-    let mut out = pick(&c, &["id", "html_url", "created_at"]);
-    out.insert("author".into(), login(&c["user"]));
-    Ok(Value::Object(out))
 }
 
 #[cfg(test)]
