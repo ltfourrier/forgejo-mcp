@@ -86,6 +86,13 @@ jobs:
           REGISTRY_USER: ${{ github.repository_owner }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
+          missing=""
+          [ -n "$GHCR_TOKEN" ] || missing="$missing GHCR_TOKEN"
+          [ -n "$REGISTRY_TOKEN" ] || missing="$missing REGISTRY_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing or empty repository secrets:$missing (Settings > Actions > Secrets)"
+            exit 1
+          fi
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
           echo "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
       - name: Push
