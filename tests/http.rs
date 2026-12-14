@@ -247,7 +247,16 @@ async fn mock_forgejo(writes: Writes) -> SocketAddr {
                     { "id": 3, "state": "REQUEST_CHANGES", "body": "Please fix", "comments_count": 1, "user": { "login": "laurent" } },
                     { "id": 4, "state": "REQUEST_REVIEW", "body": "", "comments_count": 0, "user": { "login": "laurent" } },
                 ]))
-            }),
+            })
+            .post(
+                |State(w): State<Writes>, uri: Uri, Json(body): Json<Value>| async move {
+                    record(&w, &uri, body);
+                    Json(json!({
+                        "id": 5, "state": "COMMENT", "user": { "login": "alice" },
+                        "html_url": "https://f.example/acme/app/pulls/7#issuecomment-30",
+                    }))
+                },
+            ),
         )
         .route(
             &format!("{repo}/pulls/7/reviews/3/comments"),
@@ -620,6 +629,47 @@ async fn comments_include_inline_review_comments() {
     assert_eq!(inline["path"], "src/lib.rs");
     assert_eq!(inline["line"], 12);
     assert_eq!(inline["resolved"], false);
+}
+
+#[tokio::test]
+async fn reply_to_inline_review_comment_lands_on_its_line() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    let args =
+        json!({ "owner": "acme", "repo": "app", "number": 7, "body": "Fixed", "reply_to": 9 });
+    let out = ok_json(&call(&client, "create_pull_request_comment", args).await);
+    assert_eq!(out["review_id"], 5);
+    assert_eq!(out["in_reply_to"], 9);
+    assert_eq!(out["path"], "src/lib.rs");
+    assert_eq!(out["line"], 12);
+    let writes = s.writes.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "/api/v1/repos/acme/app/pulls/7/reviews");
+    assert_eq!(
+        writes[0].1,
+        json!({
+            "event": "COMMENT",
+            "body": "",
+            "comments": [{ "path": "src/lib.rs", "body": "Fixed", "new_position": 12, "old_position": 0 }],
+        })
+    );
+}
+
+#[tokio::test]
+async fn reply_to_unknown_review_comment_is_refused() {
+    let s = setup().await;
+    let client = connect(s.addr, ALICE_CLIENT).await;
+    // 11 is a conversation comment, not an inline one.
+    let args =
+        json!({ "owner": "acme", "repo": "app", "number": 7, "body": "Fixed", "reply_to": 11 });
+    let result = call(&client, "create_pull_request_comment", args).await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text_of(&result).contains("no inline review comment 11"),
+        "{}",
+        text_of(&result)
+    );
+    assert!(s.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -130,6 +130,10 @@ pub struct CreateComment {
     pub number: u64,
     /// Comment text, in Markdown.
     pub body: String,
+    /// Id of an inline review comment (from list_pull_request_comments) to
+    /// answer. The reply is posted on the same file and line, in that
+    /// comment's thread. Without it, the comment goes to the conversation.
+    pub reply_to: Option<u64>,
 }
 
 #[tool_router(router = pull_tools, vis = "pub(crate)")]
@@ -236,7 +240,8 @@ impl ForgejoServer {
 
     #[tool(
         description = "Post a comment on a pull request's conversation, e.g. to answer \
-                       review feedback or say which commit fixed it. Use \
+                       review feedback or say which commit fixed it. To answer an inline \
+                       review comment in its own thread, pass its id as `reply_to`. Use \
                        create_issue_comment for issues.",
         annotations(
             read_only_hint = false,
@@ -250,17 +255,21 @@ impl ForgejoServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let client = self.client(&ctx)?;
-        Ok(respond(
-            post_comment(
-                &client,
-                &p.owner,
-                &p.repo,
-                p.number,
-                Kind::PullRequest,
-                &p.body,
-            )
-            .await,
-        ))
+        let result = match p.reply_to {
+            Some(id) => reply_to_review_comment(&client, &p, id).await,
+            None => {
+                post_comment(
+                    &client,
+                    &p.owner,
+                    &p.repo,
+                    p.number,
+                    Kind::PullRequest,
+                    &p.body,
+                )
+                .await
+            }
+        };
+        Ok(respond(result))
     }
 }
 
@@ -510,17 +519,8 @@ async fn list_pull_request_comments(
         .await?;
     let conversation: Vec<Value> = issue_comments.iter().map(summarize_comment).collect();
 
-    let reviews_path = format!("{}/reviews", pull_path(&p.owner, &p.repo, p.number)?);
-    let mut reviews = Vec::new();
-    for page in 1..=MAX_PAGES {
-        let query = [("page", page.to_string()), ("limit", PAGE_SIZE.to_string())];
-        let batch: Vec<Value> = client.get_query(&reviews_path, &query).await?;
-        let last_page = batch.len() < PAGE_SIZE as usize;
-        reviews.extend(batch);
-        if last_page {
-            break;
-        }
-    }
+    let reviews_path = reviews_path(&p.owner, &p.repo, p.number)?;
+    let reviews = list_reviews(client, &reviews_path).await?;
 
     let mut out_reviews = Vec::new();
     for review in &reviews {
@@ -548,8 +548,7 @@ async fn list_pull_request_comments(
         out.insert("author".into(), login(&review["user"]));
         let mut inline = Vec::new();
         if has_comments {
-            let id = review["id"].as_u64().unwrap_or_default();
-            let comments: Vec<Value> = client.get(&format!("{reviews_path}/{id}/comments")).await?;
+            let comments = review_comments(client, &reviews_path, review).await?;
             inline = comments.iter().map(summarize_review_comment).collect();
         }
         out.insert("comments".into(), Value::Array(inline));
@@ -557,6 +556,116 @@ async fn list_pull_request_comments(
     }
 
     Ok(json!({ "conversation": conversation, "reviews": out_reviews }))
+}
+
+fn reviews_path(owner: &str, repo: &str, number: u64) -> Result<String, ApiError> {
+    Ok(format!("{}/reviews", pull_path(owner, repo, number)?))
+}
+
+/// Every review of a pull request (`reviews_path` from [`reviews_path`]).
+async fn list_reviews(
+    client: &forgejo::Client,
+    reviews_path: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let mut reviews = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let query = [("page", page.to_string()), ("limit", PAGE_SIZE.to_string())];
+        let batch: Vec<Value> = client.get_query(reviews_path, &query).await?;
+        let last_page = batch.len() < PAGE_SIZE as usize;
+        reviews.extend(batch);
+        if last_page {
+            break;
+        }
+    }
+    Ok(reviews)
+}
+
+/// The inline comments of one review.
+async fn review_comments(
+    client: &forgejo::Client,
+    reviews_path: &str,
+    review: &Value,
+) -> Result<Vec<Value>, ApiError> {
+    let id = review["id"].as_u64().unwrap_or_default();
+    client.get(&format!("{reviews_path}/{id}/comments")).await
+}
+
+/// Answers inline review comment `reply_to` in its thread.
+///
+/// Forgejo's API has no "reply" endpoint (the web UI's reply is not in the
+/// API), but it shows every inline comment on the same file and line of a
+/// pull request as one thread. So the reply is a review of type `COMMENT`
+/// holding a single inline comment on the same file and line. The API cannot
+/// resolve threads either.
+async fn reply_to_review_comment(
+    client: &forgejo::Client,
+    p: &CreateComment,
+    reply_to: u64,
+) -> Result<Value, ApiError> {
+    if p.body.trim().is_empty() {
+        return Err(ApiError::InvalidArgument("comment body is empty".into()));
+    }
+    let reviews_path = reviews_path(&p.owner, &p.repo, p.number)?;
+    let mut target = None;
+    for review in list_reviews(client, &reviews_path).await? {
+        if review["comments_count"].as_u64().unwrap_or(0) == 0 {
+            continue;
+        }
+        let comments = review_comments(client, &reviews_path, &review).await?;
+        target = comments
+            .into_iter()
+            .find(|c| c["id"].as_u64() == Some(reply_to));
+        if target.is_some() {
+            break;
+        }
+    }
+    let Some(target) = target else {
+        return Err(ApiError::InvalidArgument(format!(
+            "#{} has no inline review comment {reply_to}; list_pull_request_comments \
+             shows the ids of inline comments (conversation comments cannot be replied to)",
+            p.number
+        )));
+    };
+    let comment = reply_comment(&target, &p.body)?;
+    let review: Value = client
+        .post(
+            &reviews_path,
+            &json!({ "event": "COMMENT", "body": "", "comments": [comment] }),
+        )
+        .await?;
+    let mut out = pick(&review, &["html_url", "submitted_at"]);
+    if let Some(id) = review.get("id") {
+        out.insert("review_id".into(), id.clone());
+    }
+    out.insert("author".into(), login(&review["user"]));
+    out.insert("in_reply_to".into(), reply_to.into());
+    out.extend(pick(&comment, &["path"]));
+    for (from, to) in [("new_position", "line"), ("old_position", "old_line")] {
+        if comment[from].as_u64().is_some_and(|n| n > 0) {
+            out.insert(to.into(), comment[from].clone());
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// The inline comment, for Forgejo's create-review API, that answers review
+/// comment `target`: same file, same side and line of the diff.
+fn reply_comment(target: &Value, body: &str) -> Result<Value, ApiError> {
+    let line = |key: &str| target[key].as_u64().filter(|&n| n > 0);
+    let (new, old) = (line("position"), line("original_position"));
+    let path = target["path"].as_str().filter(|p| !p.is_empty());
+    let Some(path) = path.filter(|_| new.is_some() || old.is_some()) else {
+        return Err(ApiError::InvalidArgument(format!(
+            "review comment {} is not on a line of a file",
+            target["id"]
+        )));
+    };
+    Ok(json!({
+        "path": path,
+        "body": body,
+        "new_position": new.unwrap_or(0),
+        "old_position": if new.is_some() { 0 } else { old.unwrap_or(0) },
+    }))
 }
 
 fn summarize_review_comment(c: &Value) -> Value {
@@ -618,5 +727,23 @@ mod tests {
         assert_eq!(b["old_line"], 7);
         assert!(b.get("line").is_none());
         assert_eq!(b["resolved"], true);
+    }
+
+    #[test]
+    fn reply_keeps_side_and_line() {
+        let new_side = json!({ "id": 1, "path": "a.rs", "position": 12, "original_position": 0 });
+        let old_side = json!({ "id": 2, "path": "a.rs", "position": 0, "original_position": 7 });
+        let a = reply_comment(&new_side, "ok").unwrap();
+        assert_eq!(
+            a,
+            json!({ "path": "a.rs", "body": "ok", "new_position": 12, "old_position": 0 })
+        );
+        let b = reply_comment(&old_side, "ok").unwrap();
+        assert_eq!(
+            b,
+            json!({ "path": "a.rs", "body": "ok", "new_position": 0, "old_position": 7 })
+        );
+        let no_line = json!({ "id": 3, "path": "a.rs", "position": 0, "original_position": 0 });
+        assert!(reply_comment(&no_line, "ok").is_err());
     }
 }

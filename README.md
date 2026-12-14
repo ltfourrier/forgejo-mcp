@@ -35,7 +35,7 @@ Results are trimmed-down JSON, not Forgejo's raw responses.
 | `update_pull_request` | Change title, description or base; mark ready for review (`draft: false`); close or reopen. |
 | `merge_pull_request` | Merge with a given or the repository's default style. Branch protection still applies (it is never forced); `head_sha` makes the merge fail if the branch moved. |
 | `list_pull_request_comments` | Conversation comments, and reviews with their inline comments (file, line, diff hunk, resolved). |
-| `create_pull_request_comment` | Comment on the conversation. |
+| `create_pull_request_comment` | Comment on the conversation, or answer an inline review comment in its thread (`reply_to`). |
 | `get_commit_status` | Combined CI status of a commit, branch or tag, with each check. |
 | `list_action_runs` | Forgejo Actions runs, e.g. for a commit SHA; gives the run `id`. |
 | `get_action_run_logs` | Jobs of a run and the end of the logs of the failed ones. Needs Forgejo 16 or newer. |
